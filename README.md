@@ -29,12 +29,32 @@ Works with [Claude Code](https://claude.com/claude-code) and
 
 ## Install
 
-Download the archive for your system from
-[Releases](https://github.com/tereonn/Gloss/releases) — Linux x86_64, Windows
-x86_64, macOS Apple Silicon — unpack it and put `gloss` (`gloss.exe` on
-Windows) on your `PATH`.
+**macOS and Linux:**
 
-Or build from source with Rust:
+```bash
+curl -fsSL https://raw.githubusercontent.com/tereonn/Gloss/main/install.sh | sh
+```
+
+It puts `gloss` in `~/.local/bin` and adds that directory to `PATH` in your
+shell's startup file.
+
+**Windows**, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/tereonn/Gloss/main/install.ps1 | iex
+```
+
+It puts `gloss.exe` in `%LOCALAPPDATA%\Programs\gloss` and adds that directory
+to your `PATH`; no administrator rights are needed.
+
+Open a new terminal afterwards. Both scripts install the latest release and
+check its SHA-256; set `GLOSS_VERSION` (e.g. `v0.1.0`) for another one, or
+`GLOSS_INSTALL_DIR` for another directory. Running a script again updates
+gloss.
+
+Ready builds are for Linux x86_64, Windows x86_64 and macOS on Apple Silicon;
+they are also on the [Releases](https://github.com/tereonn/Gloss/releases)
+page. Anywhere else, build from source with Rust:
 
 ```bash
 cargo install --locked --git https://github.com/tereonn/Gloss gloss
