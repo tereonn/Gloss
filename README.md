@@ -1,46 +1,82 @@
 # gloss
 
-Code review for AI coding agents. gloss records the agent's work turn by turn
-and keeps the reviewer's line-level threads and code tours outside the source,
-in a terminal UI.
+Code review for AI coding agents, in the terminal.
 
-Works with Claude Code and Codex.
+An agent makes dozens of edits in a session. gloss records its work turn by
+turn, lets you comment on any line, and gets the agent to answer next to that
+line — with words or with the edit that fixes it. Comments live outside the
+source, so the code stays clean.
+
+![Reviewing an iteration: its diff, the dialogs on it](assets/review.png)
+
+Works with [Claude Code](https://claude.com/claude-code) and
+[Codex](https://github.com/openai/codex).
+
+## What it does
+
+- **Iterations.** Every turn of the agent becomes an iteration with the diff
+  it made. Review one, or a range of them, and mark files reviewed.
+- **Dialogs on lines.** Select lines, write what is wrong. The agent reads
+  the dialog, fixes the code and replies in the thread; its edits are
+  attached to the dialog.
+- **Tours.** Ask the agent how something works, and it answers with a tour:
+  stops in the code, one call leading to the next, each with a note above
+  its lines.
+
+![A dialog: the reviewer asks, the agent answers on the line](assets/dialog.png)
+
+![A tour: a route through the calls, the note above the stop](assets/tour.png)
 
 ## Install
 
 Download the archive for your system from
-[Releases](../../releases), unpack it and put `gloss` (`gloss.exe` on Windows)
-on your `PATH`.
+[Releases](https://github.com/tereonn/Gloss/releases) — Linux x86_64, Windows
+x86_64, macOS Apple Silicon — unpack it and put `gloss` (`gloss.exe` on
+Windows) on your `PATH`.
 
 Or build from source with Rust:
 
 ```bash
-cargo install --locked --path crates/gloss
+cargo install --locked --git https://github.com/tereonn/Gloss gloss
 ```
 
-## Use
+## Quick start
 
-In the root of your project:
+1. In the root of your project, connect gloss to your agent:
 
-```bash
-gloss init
-```
+   ```bash
+   gloss init
+   ```
 
-It asks which agent to connect and registers its hooks. From then on every turn
-of the agent is recorded as an iteration.
+   It asks which agent and registers its hooks. gloss keeps its history in
+   `.gloss/` there.
 
-To review, run `gloss` in the project. Move with `j`/`k`, switch columns with
-`1`–`4`, and press `?` for every key.
+2. Work with the agent as usual. Every turn is recorded; at the start of its
+   session gloss tells the agent how to answer dialogs and lay out tours.
 
-The agent reads and answers the reviewer with `gloss dialog` and points at code
-with `gloss tour`; gloss tells it how when its session starts.
+3. Review:
 
-To disconnect gloss and delete its history:
+   ```bash
+   gloss
+   ```
 
-```bash
-gloss remove
-```
+To disconnect gloss and delete its history, run `gloss remove` in the
+project root.
+
+## Keys
+
+| Key | What it does |
+| --- | --- |
+| `1` `2` `3` `4` | iterations, files, lines, dialogs |
+| `Tab` / `Shift-Tab`, `l` / `h` | next / previous column |
+| `j` `k` | move in the column |
+| `Space` | in files: mark reviewed; in lines: diff or the whole file |
+| `v` | select lines, or a range of iterations |
+| `Enter` | open the dialog, or start one on the selected lines |
+| `T` | tours instead of dialogs |
+| `?` | every key |
+| `q q` | leave |
 
 ## License
 
-MIT
+[MIT](LICENSE)
