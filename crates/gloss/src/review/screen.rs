@@ -1,5 +1,6 @@
 //! What the review screen shows and where the reviewer is on it; keys move around it.
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use super::compose::{Compose, Editable, Modal, Send};
@@ -1694,15 +1695,18 @@ impl Screen {
         }
     }
 
-    /// Shows the selected file in the other view; the cursor stays on its line of the file when
-    /// the other view has it.
+    /// Shows the selected file in the other view; the cursor stays on its line of the file, or
+    /// goes to the nearest one the other view has. On the head of a hunk it takes the first line
+    /// of the hunk.
     fn switch_view(&mut self) -> Outcome {
         self.view = match self.view {
             View::Diff => View::File,
             View::File => View::Diff,
         };
 
-        let anchor = self.anchors.get(self.cursor).copied().flatten();
+        let below = self.anchors.iter().skip(self.cursor);
+        let above = self.anchors.iter().take(self.cursor).rev();
+        let anchor = below.chain(above).find_map(|anchor| *anchor);
         let file = match self.panel {
             Panel::Edits(_) => self.selected_edit().and_then(|row| row.file),
             Panel::Dialogs | Panel::Tours(_) => self.selected_file(),
@@ -1719,12 +1723,38 @@ impl Screen {
         Outcome::FileChanged
     }
 
-    /// Puts the cursor on the first line of `target`; it stays where it is when the lines are
-    /// not shown.
+    /// Puts the cursor on the first line of `target`; when the view has none of its lines, on
+    /// the shown line nearest to its first one in the whole diff. It stays where it is when
+    /// there is no such line.
     fn go_to(&mut self, target: &Target) {
-        if let Some(range) = self.locate(target) {
-            self.cursor = *range.start();
+        let line = self
+            .locate(target)
+            .map(|range| *range.start())
+            .or_else(|| self.nearest(target.first));
+        if let Some(line) = line {
+            self.cursor = line;
         }
+    }
+
+    /// Returns the shown line nearest to `line` in the order of the whole diff, the later one of
+    /// two as near: lines added in place of a removed one follow it. `None` when the whole diff
+    /// has no `line` or nothing is shown of it.
+    fn nearest(&self, line: LineRef) -> Option<usize> {
+        let order: HashMap<LineRef, usize> = self
+            .whole
+            .iter()
+            .enumerate()
+            .filter_map(|(at, anchor)| anchor.map(|anchor| (anchor, at)))
+            .collect();
+        let wanted = *order.get(&line)?;
+
+        self.anchors
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, anchor)| Some((index, *order.get(anchor.as_ref()?)?)))
+            .min_by_key(|(_, at)| at.abs_diff(wanted))
+            .map(|(index, _)| index)
     }
 
     /// Moves the cursor by `lines` down when `down`, up otherwise; it stops at the first and the

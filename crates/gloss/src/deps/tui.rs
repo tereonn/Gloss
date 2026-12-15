@@ -53,6 +53,10 @@ const NOTE_INDENT: usize = 8;
 /// Is the background of the lines the reviewer selects for a new dialog.
 const SELECTION: Color = Color::Blue;
 
+/// Is how many rows the lines of the file keep in sight above and below the cursor, as
+/// `scrolloff` does in vim; fewer when the column is too low for them.
+const SCROLL_MARGIN: usize = 3;
+
 /// Is the terminal taken by the review.
 /// Is where the lines of the selected file are scrolled to.
 #[derive(Default)]
@@ -60,8 +64,11 @@ struct LinesScroll {
     /// Is the first row shown; it follows the cursor of the screen.
     first: usize,
     /// Is the stop the rows were last brought to, as [`Screen::stop_place`] gives it; a stop
-    /// shown anew is brought to the top.
+    /// shown anew is brought to the top, under the margin.
     stop: Option<(usize, usize)>,
+    /// Is the view the rows were last drawn in and the row of the cursor from the top then: in
+    /// the other view the cursor keeps that row.
+    view: Option<(View, usize)>,
 }
 
 pub struct Tui {
@@ -771,17 +778,19 @@ fn number_label(screen: &Screen, iteration: IterationId) -> String {
 
 /// Draws the selected file in `area` as the diff or as the whole file, titled with its path and
 /// the view, with the line under the cursor pointed to by `❯` and, when the lines are focused,
-/// in bold; `scroll` is the first line shown, moved so that the cursor stays in sight.
+/// in bold; `scroll` is the first row shown, moved so that the cursor stays in sight with
+/// [`SCROLL_MARGIN`] rows around it. In the other view the cursor keeps its row from the top.
 ///
 /// A diff line has the numbers of the line before and after the iteration, then `-` for a
 /// removed line and `+` for an added one; a line of the whole file has its number, and `+` when
 /// the iteration changed it. A line a dialog points to has a bar in front: bright for an open
 /// dialog, dim for a closed one, thick for the selected one. The selected lines have a
-/// background.
+/// background. Code too long for the column wraps under its start, with the bar in front.
 ///
 /// Over a tour the note of the stop stands above its lines, in rows of its own between the
 /// lines of the file, under the code and on the bar of the stop; it is brought in sight with
-/// them. A stop selected anew is brought to the top: its note, or its first line.
+/// them. A stop selected anew is brought to the top, under the margin: its note, or its first
+/// line.
 fn draw_lines(frame: &mut Frame, area: Rect, screen: &Screen, scroll: &mut LinesScroll) {
     let view = match screen.view() {
         View::Diff => "diff",
@@ -824,67 +833,105 @@ fn draw_lines(frame: &mut Frame, area: Rect, screen: &Screen, scroll: &mut Lines
     let within = |lines: &Option<RangeInclusive<usize>>, index| {
         lines.as_ref().is_some_and(|lines| lines.contains(&index))
     };
-    let mut lines: Vec<Line> = screen
+    // The frame takes a column on each side.
+    let width = usize::from(area.width.saturating_sub(2));
+    let shown: Vec<Vec<Line>> = screen
         .lines()
         .iter()
         .zip(marks)
         .enumerate()
         .map(|(index, (line, mark))| {
-            let mut shown = shown_line(line, screen.pieces(index));
-            shown
-                .spans
-                .insert(0, mark_span(mark, within(&selected, index)));
-            shown
-                .spans
-                .insert(0, pointer_span(index == cursor, focused));
+            let (head, code) = shown_line(line, screen.pieces(index));
+            let pointer = pointer_span(index == cursor, focused);
+            let mark = mark_span(mark, within(&selected, index));
+            let gutter = pointer.width() + mark.width() + head.width();
+            let under_head = Span::raw(" ".repeat(head.width()));
+            let mut style = Style::new();
             if within(&selection, index) {
-                shown = shown.patch_style(Style::new().bg(SELECTION));
+                style = style.bg(SELECTION);
             }
             // The line under the cursor keeps its colours: a background would fight those of
             // the code.
             if index == cursor && focused {
-                shown = shown.patch_style(Style::new().add_modifier(Modifier::BOLD));
+                style = style.add_modifier(Modifier::BOLD);
             }
-            shown
+
+            code_rows(&code, width.saturating_sub(gutter))
+                .into_iter()
+                .enumerate()
+                .map(|(row, code)| {
+                    let mut spans = if row == 0 {
+                        vec![pointer.clone(), mark.clone(), head.clone()]
+                    } else {
+                        vec![
+                            pointer_span(false, focused),
+                            mark.clone(),
+                            under_head.clone(),
+                        ]
+                    };
+                    spans.extend(code);
+                    Line::from(spans).patch_style(style)
+                })
+                .collect()
         })
         .collect();
 
-    // The note of a stop takes rows of its own above the line it stands at.
-    let (note_at, note_rows) = match screen.stop_note() {
-        Some((at, note)) => {
-            let at = at.min(lines.len());
-            // The frame takes a column on each side.
-            let rows = note_rows(note, usize::from(area.width.saturating_sub(2)));
-            let count = rows.len();
-            lines.splice(at..at, rows);
-            (at, count)
+    // The note of a stop takes rows of its own above the line it stands at. Each line is
+    // known by its first and its last row.
+    let mut note = screen
+        .stop_note()
+        .map(|(at, note)| (at.min(shown.len()), note_rows(note, width)));
+    let note_at = note.as_ref().map(|(at, _)| *at);
+    let mut note_row = 0;
+    let mut lines = Vec::new();
+    let mut rows_of = Vec::with_capacity(shown.len());
+    for (index, rows) in shown.into_iter().enumerate() {
+        if note_at == Some(index)
+            && let Some((_, note)) = note.take()
+        {
+            note_row = lines.len();
+            lines.extend(note);
         }
-        None => (0, 0),
-    };
-    let row_of = |line: usize| {
-        if line >= note_at {
-            line + note_rows
-        } else {
-            line
-        }
-    };
+        rows_of.push((lines.len(), lines.len() + rows.len().max(1) - 1));
+        lines.extend(rows);
+    }
+    if let Some((_, note)) = note {
+        note_row = lines.len();
+        lines.extend(note);
+    }
 
-    // The frame takes a row above and below. The cursor stays in sight; on the line the note
-    // stands at, the note does too.
+    // The frame takes a row above and below. The cursor stays in sight with the margin around
+    // it; on the line the note stands at, the note does too. A line taller than the column
+    // shows from its start.
     let height = usize::from(area.height.saturating_sub(2)).max(1);
-    let bottom = row_of(cursor);
-    let top = if note_rows > 0 && cursor == note_at {
-        note_at
+    let margin = SCROLL_MARGIN.min(height.saturating_sub(1) / 2);
+    let (first_row, bottom) = rows_of.get(cursor).copied().unwrap_or((0, 0));
+    let top = if note_at == Some(cursor) {
+        note_row
     } else {
-        bottom
+        first_row
     };
     let stop = screen.stop_place();
-    if (stop.is_some() && stop != scroll.stop) || top < scroll.first {
-        scroll.first = top;
-    } else if bottom >= scroll.first + height {
-        scroll.first = bottom + 1 - height;
+    let view = screen.view();
+    if stop.is_some() && stop != scroll.stop {
+        scroll.first = top.saturating_sub(margin);
+    } else {
+        if let Some((last_view, row)) = scroll.view
+            && last_view != view
+        {
+            scroll.first = top.saturating_sub(row);
+        }
+        if top < scroll.first + margin {
+            scroll.first = top.saturating_sub(margin);
+        } else if bottom + margin >= scroll.first + height {
+            scroll.first = (bottom + margin + 1)
+                .min(lines.len())
+                .saturating_sub(height)
+                .min(top);
+        }
     }
     scroll.stop = stop;
+    scroll.view = Some((view, top.saturating_sub(scroll.first)));
 
     let offset = u16::try_from(scroll.first).unwrap_or(u16::MAX);
     let paragraph = Paragraph::new(lines)
@@ -950,15 +997,16 @@ fn mark_span(mark: Option<DialogState>, selected: bool) -> Span<'static> {
     span.bg(Color::Reset)
 }
 
-/// Returns how `line` of the selected file is drawn, its code in `pieces` by kind; the code is
-/// drawn without colours when there are none.
+/// Returns how `line` of the selected file is drawn: its head, the numbers and the sign, and
+/// its code in `pieces` by kind; the code is drawn without colours when there are none. A note
+/// and the head of a hunk have no head: they are all code.
 ///
 /// What the line is in the diff shows in the colour of its numbers and sign: the code keeps
 /// the colours of its kinds.
-fn shown_line<'a>(line: &'a ShownLine, pieces: &[Piece]) -> Line<'a> {
+fn shown_line<'a>(line: &'a ShownLine, pieces: &[Piece]) -> (Span<'a>, Vec<Span<'a>>) {
     let (head, text, colour) = match line {
-        ShownLine::Note(text) => return Line::from(text.as_str().dim().italic()),
-        ShownLine::Hunk(text) => return Line::from(text.as_str().cyan()),
+        ShownLine::Note(text) => return (Span::raw(""), vec![text.as_str().dim().italic()]),
+        ShownLine::Hunk(text) => return (Span::raw(""), vec![text.as_str().cyan()]),
         ShownLine::Context { old, new, text } => (format!("{old:>4} {new:>4}   "), text, None),
         ShownLine::File { new, text, changed } => {
             let colour = changed.then_some(Color::Green);
@@ -973,20 +1021,49 @@ fn shown_line<'a>(line: &'a ShownLine, pieces: &[Piece]) -> Line<'a> {
         Some(colour) => head.fg(colour),
         None => Span::raw(head),
     };
-    let mut spans = vec![head];
-    if pieces.is_empty() {
-        spans.push(Span::raw(diff::shown(text)));
+    let code = if pieces.is_empty() {
+        vec![Span::raw(diff::shown(text))]
     } else {
-        spans.extend(pieces.iter().map(|piece| {
-            let text = diff::shown(&piece.text);
-            match piece.kind {
-                None => Span::raw(text),
-                Some(kind) => Span::styled(text, kind_style(kind)),
+        pieces
+            .iter()
+            .map(|piece| {
+                let text = diff::shown(&piece.text);
+                match piece.kind {
+                    None => Span::raw(text),
+                    Some(kind) => Span::styled(text, kind_style(kind)),
+                }
+            })
+            .collect()
+    };
+
+    (head, code)
+}
+
+/// Returns `code` in rows of at most `width` cells; a row breaks anywhere, as code has no
+/// words to keep whole. Code that fits, and no code, is a single row.
+fn code_rows(code: &[Span<'_>], width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let mut rows = vec![Vec::new()];
+    let mut used = 0;
+    for span in code {
+        for grapheme in span.styled_graphemes(Style::new()) {
+            let cells = Span::raw(grapheme.symbol).width();
+            if used > 0 && used + cells > width {
+                rows.push(Vec::new());
+                used = 0;
             }
-        }));
+            used += cells;
+            let row: &mut Vec<Span<'static>> = rows.last_mut().expect("there is always a row");
+            match row.last_mut() {
+                Some(last) if last.style == grapheme.style => {
+                    last.content.to_mut().push_str(grapheme.symbol);
+                }
+                _ => row.push(Span::styled(grapheme.symbol.to_owned(), grapheme.style)),
+            }
+        }
     }
 
-    Line::from(spans)
+    rows
 }
 
 /// Returns how code of `kind` is drawn. Code of no kind has the colour of the text.
