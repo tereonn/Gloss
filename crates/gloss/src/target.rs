@@ -56,6 +56,20 @@ impl fmt::Display for Target {
 }
 
 impl Target {
+    /// Returns the range from the first to the last of `lines` of `file` after the iteration.
+    pub fn after(file: RelPath, lines: &RangeInclusive<usize>) -> Target {
+        let line = |line| LineRef {
+            side: Side::After,
+            line,
+        };
+
+        Target {
+            file,
+            first: line(*lines.start()),
+            last: line(*lines.end()),
+        }
+    }
+
     /// Returns the diff lines the range takes, as indices into `anchors`: the anchors of the
     /// diff lines in their order, `None` for a line nothing points to. `None` when an end is not
     /// found, or the last comes before the first.
@@ -70,8 +84,8 @@ impl Target {
     /// Returns the lines of a view the range takes, as indices into `view`, the anchors of
     /// the view's lines: from the first to the last line of the view that is in the range.
     /// `whole` is the anchors of every line of the diff, removed ones too, in order; the range
-    /// is found there, so that a view without some of its lines, as the whole file is without
-    /// the removed ones, shows those it has. `None` when the view has none of them.
+    /// is found there, so that a view without some of its lines, as hunks are without those far
+    /// from the changes, shows those it has. `None` when the view has none of them.
     pub fn locate_in(
         &self,
         view: &[Option<LineRef>],

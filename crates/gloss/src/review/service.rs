@@ -11,7 +11,7 @@ use crate::acp::{Conversation, Event, Permission, StartError};
 use crate::deps::programs::Programs;
 use crate::deps::storage::{DialogId, SessionId, Storage};
 use crate::project::Project;
-use crate::text;
+use crate::text::to_agent;
 
 /// Is how long the agent gets to stop its turn when the reviewer leaves.
 const LEAVE: Duration = Duration::from_secs(3);
@@ -106,9 +106,7 @@ impl<P: Programs> Service<P> {
     ) -> Result<(), StartError> {
         let database = project.database();
         let session = storage
-            .sessions(&database)?
-            .into_iter()
-            .find(|session| session.active)
+            .active_session(&database)?
             .ok_or_else(|| io::Error::other("there is no active session"))?;
 
         let open = self.conversation.take().filter(|(of, _)| *of == session.id);
@@ -122,7 +120,7 @@ impl<P: Programs> Service<P> {
                 .ok_or_else(|| io::Error::other("no agent is connected"))?;
             Conversation::start(&self.programs, agent, project.root(), session.conversation)?
         };
-        conversation.say(text::answer_dialogs(dialogs));
+        conversation.say(to_agent::answer_dialogs(dialogs));
         self.conversation = Some((session.id, conversation));
         self.doing = Doing::Working;
         self.closed();

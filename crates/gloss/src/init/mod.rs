@@ -3,7 +3,7 @@
 mod dialog;
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::agent::{self, Agent, Undo};
 use crate::deps::clock::Clock;
@@ -13,6 +13,11 @@ use crate::deps::storage::Storage;
 use crate::deps::terminal::Terminal;
 use crate::project::{self, Project, Staging};
 use crate::record::{self, Content};
+use crate::text;
+
+/// Is how many times at most the progress is shown anew: often enough to be seen moving, and
+/// not at every file, which would take longer than the file.
+const PROGRESS_STEPS: usize = 1_000;
 
 /// Is why init did not connect the project.
 pub enum InitError {
@@ -97,7 +102,9 @@ pub fn run(
         }
     };
 
-    let written = match write(fs, storage, scope, clock, &root, &staging, agent) {
+    let written = write(fs, terminal, storage, scope, clock, &staging, agent);
+    terminal.show_passing("");
+    let written = match written {
         Ok(written) => written,
         Err(error) => {
             staging.abandon(fs);
@@ -124,7 +131,8 @@ struct Written {
 }
 
 /// Runs the steps of init that write, short of the rename: the temporary directory, the
-/// database with every file of the project `root`, the hooks of `agent`.
+/// database with every file of the project, the hooks of `agent`. How far it is stands in the
+/// passing line of `terminal`.
 ///
 /// The first iteration is dated before the walk, so that a file changed during it is not
 /// earlier than the iteration. A file that cannot be read is recorded with the error; a
@@ -135,15 +143,17 @@ struct Written {
 /// Returns the error of the first step that failed.
 fn write<L>(
     fs: &impl Fs,
+    terminal: &impl Terminal,
     storage: &impl Storage,
     scope: &impl Scope,
     clock: &impl Clock,
-    root: &Path,
     staging: &Staging<L>,
     agent: Agent,
 ) -> io::Result<Written> {
+    let root = staging.root();
     staging.create(fs)?;
 
+    terminal.show_passing(text::looking_for_files());
     let now_ns = clock.now_ns();
     // gloss's own ignore rules live in the service directory, which does not exist yet.
     let walk = scope.walk(root, None)?;
@@ -154,8 +164,13 @@ fn write<L>(
         )));
     }
 
-    let (mut files, mut binary, mut large, mut unreadable) = (0, 0, 0, 0);
+    let total = walk.files.len();
+    let shown_every = total.div_ceil(PROGRESS_STEPS).max(1);
+    let (mut files, mut binary, mut large, mut unreadable) = (0_usize, 0, 0, 0);
     let states = walk.files.into_iter().map(|file| {
+        if files.is_multiple_of(shown_every) {
+            terminal.show_passing(&text::indexing(files, total));
+        }
         let state = record::capture(fs, root, &file.path, file.metadata)?;
         files += 1;
         match state.content {

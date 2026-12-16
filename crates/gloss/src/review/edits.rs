@@ -9,6 +9,7 @@ use super::list;
 use crate::deps::storage::{
     About, AgentEdit, ChangedFile, Dialog, DialogId, DiffOf, EditedFile, Message, Span, StateId,
 };
+use crate::path::RelPath;
 
 /// Is a row of the edits of a dialog: the origin, or one file of an edit of the agent for it,
 /// or an edit that changed no file.
@@ -36,22 +37,35 @@ pub struct Edits {
     dialog: DialogId,
     /// Is the iterations of the diff it was started on.
     span: Span,
-    /// Is the file the dialog is on as that diff changed it.
+    /// Is the file the dialog is on.
+    path: RelPath,
+    /// Is that file as that diff changed it, once the files of the diff are known.
     origin: Option<ChangedFile>,
     /// Is the selected row.
     row: usize,
 }
 
 impl Edits {
-    /// Returns the edits of `dialog`, with the origin selected; `origin` is the file it is on as
-    /// the diff it was started on changed it, when that diff changed it.
-    pub fn new(dialog: &Dialog, origin: Option<ChangedFile>) -> Edits {
+    /// Returns the edits of `dialog`, with the origin selected; its file comes with
+    /// [`Edits::find_origin`].
+    pub fn new(dialog: &Dialog) -> Edits {
         Edits {
             dialog: dialog.data.id,
             span: dialog.data.span(),
-            origin,
+            path: dialog.data.target.file.clone(),
+            origin: None,
             row: 0,
         }
+    }
+
+    /// Finds the file the dialog is on among `files`, those of the diff it was started on.
+    pub fn find_origin(&mut self, files: &[ChangedFile]) {
+        self.origin = files.iter().find(|file| file.path == self.path).cloned();
+    }
+
+    /// Returns the file the dialog is on.
+    pub fn path(&self) -> &RelPath {
+        &self.path
     }
 
     /// Returns the dialog whose edits these are.

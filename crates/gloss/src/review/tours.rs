@@ -2,20 +2,17 @@
 //!
 //! Hides how the reviewer goes through the tours: a list of them first, then into one and
 //! through its stops; which tour and stop are selected and how they stay selected when the
-//! tours change; the question whether to delete a tour; and the lines a stop points to.
+//! tours change; and the lines a stop points to.
 
 use super::list;
 use crate::deps::storage::{Stop, Tour, TourId};
-use crate::target::{LineRef, Side, Target};
+use crate::target::Target;
 
-/// Is the tours of the active session, newest first, and the tour asked about whether to delete
-/// it, while the question stands.
+/// Is the tours of the active session.
 #[derive(Default)]
 pub struct Tours {
-    /// Is the tours.
+    /// Is the tours, newest first.
     list: Vec<Tour>,
-    /// Is the tour asked about.
-    deleting: Option<TourId>,
 }
 
 /// Is a walk through the tours, while they are shown instead of the dialogs: in the list of
@@ -124,8 +121,7 @@ impl Tours {
 
     /// Returns the selected tour of `walk`.
     pub fn tour<'a>(&'a self, walk: &Walk) -> Option<&'a Tour> {
-        let id = walk.tour?;
-        self.list.iter().find(|tour| tour.id == id)
+        self.get(walk.tour?)
     }
 
     /// Returns the row of the selected tour of `walk` in the list.
@@ -156,20 +152,8 @@ impl Tours {
             .map(|tour| tour.id)
     }
 
-    /// Asks whether to delete the selected tour of `walk`.
-    pub fn ask_delete(&mut self, walk: &Walk) {
-        self.deleting = walk.tour.filter(|_| self.tour(walk).is_some());
-    }
-
-    /// Drops the question whether to delete a tour, and returns the tour it was about.
-    pub fn take_deleting(&mut self) -> Option<TourId> {
-        self.deleting.take()
-    }
-
-    /// Returns the tour asked about whether to delete it, while the question stands.
-    pub fn deleting(&self) -> Option<&Tour> {
-        let id = self.deleting?;
-
+    /// Returns the tour `id`, while there is one.
+    pub fn get(&self, id: TourId) -> Option<&Tour> {
         self.list.iter().find(|tour| tour.id == id)
     }
 }
@@ -178,14 +162,6 @@ impl Tours {
 /// the whole file.
 pub fn stop_target(stop: &Stop) -> Target {
     let lines = stop.lines.clone().unwrap_or(1..=1);
-    let line = |line| LineRef {
-        side: Side::After,
-        line,
-    };
 
-    Target {
-        file: stop.file.clone(),
-        first: line(*lines.start()),
-        last: line(*lines.end()),
-    }
+    Target::after(stop.file.clone(), &lines)
 }

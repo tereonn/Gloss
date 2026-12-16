@@ -2,11 +2,13 @@
 
 use std::io;
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 use crate::deps::clock::Clock;
 use crate::deps::fs::Fs;
-use crate::deps::scope::Scope;
+use crate::deps::scope::{Scope, Walk};
 use crate::deps::storage::{Stop, Storage, TourId};
+use crate::diff;
 use crate::path::RelPath;
 use crate::project::Project;
 use crate::record::{self, Content};
@@ -96,43 +98,16 @@ pub fn new(
     }
 
     let walk = scope.walk(project.root(), Some(&project.ignore_file()))?;
-    let mut parsed = Vec::new();
+    let mut checked = Vec::new();
     let mut refused = Vec::new();
     for given in stops {
-        let refuse = |why| Refused {
-            stop: given.clone(),
-            why,
-        };
-        let Some(place) = parse(given) else {
-            refused.push(refuse(Why::Syntax));
-            continue;
-        };
-        let file = RelPath::from_abs(project.root(), &project.root().join(place.path)).ok();
-        let Some(walked) = walk
-            .files
-            .iter()
-            .find(|walked| Some(&walked.path) == file.as_ref())
-        else {
-            refused.push(refuse(Why::NotFollowed));
-            continue;
-        };
-        if let Some(lines) = &place.lines {
-            let state = record::capture(fs, project.root(), &walked.path, walked.metadata)?;
-            let Content::Text(bytes) = state.content else {
-                refused.push(refuse(Why::NotText));
-                continue;
-            };
-            let count = line_count(&bytes);
-            if *lines.end() > count {
-                refused.push(refuse(Why::PastEnd { lines: count }));
-                continue;
-            }
+        match check(fs, project.root(), &walk, given)? {
+            Ok(stop) => checked.push(stop),
+            Err(why) => refused.push(Refused {
+                stop: given.clone(),
+                why,
+            }),
         }
-        parsed.push(Stop {
-            file: walked.path.clone(),
-            lines: place.lines,
-            note: place.note,
-        });
     }
     if !refused.is_empty() {
         return Err(TourError::Stops(refused));
@@ -150,15 +125,52 @@ pub fn new(
         iteration,
         question,
         list,
-        &parsed,
+        &checked,
         clock.now_ns(),
     )?;
 
     Ok(Made {
         tour,
-        stops: parsed.len(),
+        stops: checked.len(),
         in_turn: open.is_some(),
     })
+}
+
+/// Returns the stop `given` by the agent, checked against the files of the project `root` found
+/// by `walk`, or why it points nowhere.
+///
+/// # Errors
+///
+/// Returns the error of the file system.
+fn check(fs: &impl Fs, root: &Path, walk: &Walk, given: &str) -> io::Result<Result<Stop, Why>> {
+    let Some(place) = parse(given) else {
+        return Ok(Err(Why::Syntax));
+    };
+    let file = RelPath::from_abs(root, &root.join(place.path)).ok();
+    let Some(walked) = walk
+        .files
+        .iter()
+        .find(|walked| Some(&walked.path) == file.as_ref())
+    else {
+        return Ok(Err(Why::NotFollowed));
+    };
+    if let Some(lines) = &place.lines {
+        let state = record::capture(fs, root, &walked.path, walked.metadata)?;
+        let Content::Text(bytes) = state.content else {
+            return Ok(Err(Why::NotText));
+        };
+        // The reviewer walks the lines as the diff numbers them.
+        let count = diff::broken(&String::from_utf8_lossy(&bytes)).len();
+        if *lines.end() > count {
+            return Ok(Err(Why::PastEnd { lines: count }));
+        }
+    }
+
+    Ok(Ok(Stop {
+        file: walked.path.clone(),
+        lines: place.lines,
+        note: place.note,
+    }))
 }
 
 /// Is a stop as the agent wrote it, before the file is looked at.
@@ -198,14 +210,4 @@ fn parse(given: &str) -> Option<Place<'_>> {
         lines,
         note: note.map(str::to_owned),
     })
-}
-
-/// Returns how many lines `bytes` has: the last one may have no line end.
-fn line_count(bytes: &[u8]) -> usize {
-    let ends = bytes.iter().filter(|byte| **byte == b'\n').count();
-
-    match bytes.last() {
-        Some(b'\n') | None => ends,
-        Some(_) => ends + 1,
-    }
 }

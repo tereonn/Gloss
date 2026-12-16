@@ -41,6 +41,17 @@ impl RelPath {
         std::str::from_utf8(&name[dot + 1..]).ok()
     }
 
+    /// Returns the directory of the file and its name, as they are shown to a person; the
+    /// directory of a file in the root is empty.
+    pub fn dir_and_name(&self) -> (String, String) {
+        let path = self.to_string();
+
+        match path.rsplit_once('/') {
+            Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+            None => (String::new(), path),
+        }
+    }
+
     /// Returns whether the path is `dir` itself or lies under it.
     pub fn is_under(&self, dir: &RelPath) -> bool {
         self.0

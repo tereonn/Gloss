@@ -1,8 +1,11 @@
 //! How the interface is drawn: ratatui and crossterm, the raw mode, the layout of the columns,
-//! the colours, reading the keys.
+//! the colours, reading the keys. How lines of code look is `code`'s, how text is cut to the
+//! width is `fit`'s.
+
+mod code;
+mod fit;
 
 use std::io;
-use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
@@ -18,21 +21,18 @@ use ratatui::widgets::{
 };
 use ratatui::{DefaultTerminal, Frame};
 
-use super::tints::{Tint, Tints};
+use self::code::{LinesScroll, draw_lines, modal_code};
+use self::fit::{cells, end_of_path, short_name, spaced, wrapped};
+use super::tints::Tints;
 use crate::carry::Change;
-use crate::deps::storage::{
-    self, About, Author, Dialog, DialogState, DiffOf, IterationId, Message,
-};
-use crate::diff::{self, ShownLine};
+use crate::deps::storage::{self, About, Author, DialogState, DiffOf, IterationId, Message};
 use crate::path::RelPath;
 use crate::record::Status;
 use crate::review::edits::Edits;
-use crate::review::screen::{
-    AgentQuestion, Entry, Focus, HELP, Key, Origin, Panel, Quit, Screen, View,
-};
+use crate::review::placed::{Origin, Placed};
+use crate::review::screen::{Entry, Focus, HELP, Key, Panel, Question, Quit, Screen};
 use crate::review::service::Doing;
 use crate::review::tours::Walk;
-use crate::syntax::{Kind, Piece};
 use crate::target::Target;
 use crate::text;
 
@@ -52,29 +52,9 @@ const ACCENT: Color = Color::Yellow;
 /// diff its lines have a thick bar instead: a background would hide the colours there.
 const SELECTED_DIALOG: Color = Color::DarkGray;
 
-/// Is the column the text of the note of a stop starts at, past the pointer, the bar and
-/// `  ▸ `: where the numbers of the lines are, left of the code.
-const NOTE_INDENT: usize = 8;
-
-/// Is the background of the lines the reviewer selects for a new dialog.
+/// Is the background of what the reviewer selects: lines for a new dialog, a range of
+/// iterations.
 const SELECTION: Color = Color::Blue;
-
-/// Is how many rows the lines of the file keep in sight above and below the cursor, as
-/// `scrolloff` does in vim; fewer when the column is too low for them.
-const SCROLL_MARGIN: usize = 3;
-
-/// Is where the lines of the selected file are scrolled to.
-#[derive(Default)]
-struct LinesScroll {
-    /// Is the first row shown; it follows the cursor of the screen.
-    first: usize,
-    /// Is the stop the rows were last brought to, as [`Screen::stop_place`] gives it; a stop
-    /// shown anew is brought to the top, under the margin.
-    stop: Option<(usize, usize)>,
-    /// Is the view the rows were last drawn in and the row of the cursor from the top then: in
-    /// the other view the cursor keeps that row.
-    view: Option<(View, usize)>,
-}
 
 /// Is the terminal taken by the review.
 pub struct Tui {
@@ -256,7 +236,7 @@ fn draw_permission(frame: &mut Frame, area: Rect, screen: &Screen) -> usize {
     let mut lines: Vec<Line> = permission
         .title
         .lines()
-        .map(|line| Line::from(diff::shown(line).bold()))
+        .map(|line| Line::from(spaced(line).bold()))
         .collect();
     if !permission.details.is_empty() {
         lines.push(Line::raw(""));
@@ -264,7 +244,7 @@ fn draw_permission(frame: &mut Frame, area: Rect, screen: &Screen) -> usize {
             permission
                 .details
                 .iter()
-                .map(|line| Line::raw(diff::shown(line))),
+                .map(|line| Line::raw(spaced(line))),
         );
     }
     let what_is_asked = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -369,7 +349,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, screen: &Screen) {
         .iter()
         .map(|session| {
             let mark = if session.active { "●" } else { " " };
-            let since = match screen.iteration_number(session.mark) {
+            let since = match screen.iterations().number(session.mark) {
                 Some(number) => format!("  marked on #{number}"),
                 None => String::new(),
             };
@@ -559,48 +539,6 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tint
     frame.render_widget(input, input_area);
 }
 
-/// Returns the lines the message of the open window is about, in rows `width` wide, with a rule
-/// under them, `height` rows at most: what does not fit is counted. Empty when the lines are
-/// not among the shown ones.
-fn modal_code(
-    screen: &Screen,
-    width: u16,
-    height: u16,
-    tints: Option<Tints>,
-) -> Vec<Line<'static>> {
-    /// Is how many rows are too few to leave any of them empty.
-    const LOW: usize = 5;
-    let (width, height) = (usize::from(width), usize::from(height));
-    let Some(range) = screen.modal_lines().filter(|_| height > 1) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<Line> = range
-        .filter_map(|index| Some((index, screen.lines().get(index)?)))
-        .flat_map(|(index, line)| {
-            line_rows(line, screen.pieces(index), width, line_tint(line, tints))
-        })
-        .map(Line::from)
-        .collect();
-
-    // An empty row above the code and one under it, unless the window is too low for them.
-    let padding = usize::from(height > LOW);
-    // The rule takes a row, and so does the count.
-    let most = height - 1 - 2 * padding;
-    if rows.len() > most {
-        let shown = most.saturating_sub(1);
-        let more = format!("… {} more rows", rows.len() - shown);
-        rows.truncate(shown);
-        rows.push(Line::from(more.dim()));
-    }
-    for _ in 0..padding {
-        rows.insert(0, Line::raw(""));
-        rows.push(Line::raw(""));
-    }
-    rows.push(Line::from("─".repeat(width).dim()));
-
-    rows
-}
-
 /// Draws the messages of a dialog window in `area`, a line each of `feed` wrapped, scrolled so
 /// that the newest are in sight. A line marked in `feed` has a thin line on its left, down all
 /// its rows.
@@ -642,7 +580,7 @@ fn edit_label(
     lines: Option<&Target>,
 ) -> String {
     let place = lines.map_or_else(|| path.to_string(), ToString::to_string);
-    match screen.iteration_number(iteration) {
+    match screen.iterations().number(iteration) {
         Some(number) => format!("on the edit in #{number}: {place}"),
         None => format!("on the edit of {place}"),
     }
@@ -668,13 +606,13 @@ fn draw_dialogs(frame: &mut Frame, area: Rect, screen: &Screen) {
         Panel::Dialogs => {}
     }
     let focused = screen.focus() == Focus::Messages;
-    let title = if screen.show_closed() {
+    let title = if screen.dialogs().show_closed() {
         "Messages (all)"
     } else {
         "Messages (open)"
     };
     let block = column(title, focused);
-    let dialogs = screen.dialogs();
+    let dialogs = screen.dialogs().list();
     if dialogs.is_empty() {
         let empty = list(
             [ListItem::new("no messages yet".dim())],
@@ -687,13 +625,8 @@ fn draw_dialogs(frame: &mut Frame, area: Rect, screen: &Screen) {
 
     let items: Vec<ListItem> = dialogs
         .iter()
-        .map(|dialog| dialog_item(screen, dialog))
+        .map(|placed| dialog_item(screen, placed))
         .collect();
-    let selected = screen.selected_dialog().and_then(|selected| {
-        dialogs
-            .iter()
-            .position(|shown| std::ptr::eq(*shown, selected))
-    });
     // Out of focus the selected dialog keeps a quiet background.
     let style = if focused {
         highlight(true)
@@ -701,7 +634,7 @@ fn draw_dialogs(frame: &mut Frame, area: Rect, screen: &Screen) {
         Style::new().bg(SELECTED_DIALOG)
     };
     let list = list(items, block, style);
-    let mut state = ListState::default().with_selected(selected);
+    let mut state = ListState::default().with_selected(screen.dialogs().selected_row());
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -834,7 +767,7 @@ fn tour_head<'a>(screen: &Screen, tour: &'a storage::Tour, width: usize) -> Vec<
     if !tour.opened {
         head.push("new ".fg(ACCENT));
     }
-    if let Some(number) = screen.iteration_number(tour.iteration) {
+    if let Some(number) = screen.iterations().number(tour.iteration) {
         head.push(format!("#{number} ").dim());
     }
     let indent = head.iter().map(Span::width).sum::<usize>();
@@ -846,38 +779,10 @@ fn tour_head<'a>(screen: &Screen, tour: &'a storage::Tour, width: usize) -> Vec<
     lines
 }
 
-/// Returns `text` in lines of at most `width` characters, broken between words; a word longer
-/// than a line is broken inside. Always at least one line.
-fn wrapped(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let mut word: Vec<char> = word.chars().collect();
-        let used = line.chars().count();
-        if used > 0 && used + 1 + word.len() <= width {
-            line.push(' ');
-            line.extend(word);
-            continue;
-        }
-        if used > 0 {
-            lines.push(std::mem::take(&mut line));
-        }
-        while word.len() > width {
-            lines.push(word.drain(..width).collect());
-        }
-        line = word.into_iter().collect();
-    }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-
-    lines
-}
-
-/// Returns the row of `dialog` in the list of dialogs of `screen`; a dialog carried from an
-/// earlier iteration says from which and what happened to its lines.
-fn dialog_item<'a>(screen: &Screen, dialog: &'a Dialog) -> ListItem<'a> {
+/// Returns the row of the dialog `placed` in the list of dialogs of `screen`; a dialog carried
+/// from an earlier iteration says from which and what happened to its lines.
+fn dialog_item<'a>(screen: &Screen, placed: &'a Placed) -> ListItem<'a> {
+    let dialog = &placed.dialog;
     let icon = match dialog.data.state {
         DialogState::Open => "●",
         DialogState::Closed => "○",
@@ -889,14 +794,11 @@ fn dialog_item<'a>(screen: &Screen, dialog: &'a Dialog) -> ListItem<'a> {
         .and_then(|message| message.text.lines().next())
         .unwrap_or_default();
 
-    let mut lines = vec![Line::from(format!(
-        "{icon} {}  ({count})",
-        dialog.data.target
-    ))];
+    let mut lines = vec![Line::from(format!("{icon} {}  ({count})", placed.target))];
     // On a line of its own: the column is narrow.
     let from =
         span_label(screen, dialog.data.span()).unwrap_or_else(|| "another iteration".to_owned());
-    match screen.origin(dialog) {
+    match &placed.origin {
         Origin::Own => {}
         Origin::Range => lines.push(Line::from(format!("  from {from}").italic())),
         Origin::Carried(carried) => {
@@ -915,8 +817,8 @@ fn dialog_item<'a>(screen: &Screen, dialog: &'a Dialog) -> ListItem<'a> {
 /// Returns how the reviewer sees `span`: `#N` for one iteration, `#A..#B` for a range; `None`
 /// when an end is not shown.
 fn span_label(screen: &Screen, span: storage::Span) -> Option<String> {
-    let first = screen.iteration_number(span.first)?;
-    let last = screen.iteration_number(span.last)?;
+    let first = screen.iterations().number(span.first)?;
+    let last = screen.iterations().number(span.last)?;
 
     Some(if first == last {
         format!("#{last}")
@@ -927,417 +829,26 @@ fn span_label(screen: &Screen, span: storage::Span) -> Option<String> {
 
 /// Returns how the reviewer sees `iteration`: its number, or a word when it is not shown.
 fn number_label(screen: &Screen, iteration: IterationId) -> String {
-    screen.iteration_number(iteration).map_or_else(
+    screen.iterations().number(iteration).map_or_else(
         || "another iteration".to_owned(),
         |number| format!("#{number}"),
     )
-}
-
-/// Draws the selected file in `area` as the diff or as the whole file, titled with its path and
-/// the view, with the line under the cursor pointed to by `❯` and, when the lines are focused,
-/// in bold; `scroll` is the first row shown, moved so that the cursor stays in sight with
-/// [`SCROLL_MARGIN`] rows around it. In the other view the cursor keeps its row from the top.
-///
-/// A diff line has the numbers of the line before and after the iteration, then `-` for a
-/// removed line and `+` for an added one; a line of the whole file has its number, and `+` when
-/// the iteration changed it. The changed lines have the background of `tints`. A line a dialog
-/// points to has a bar in front: bright for an open dialog, dim for a closed one, thick for the
-/// selected one. The selected lines have a background of their own. Code too long for the
-/// column wraps under its start, with the bar in front.
-///
-/// Over a tour the note of the stop stands above its lines, in rows of its own between the
-/// lines of the file, under the code and on the bar of the stop; it is brought in sight with
-/// them. A stop selected anew is brought to the top, under the margin: its note, or its first
-/// line.
-fn draw_lines(
-    frame: &mut Frame,
-    area: Rect,
-    screen: &Screen,
-    scroll: &mut LinesScroll,
-    tints: Option<Tints>,
-) {
-    let view = match screen.view() {
-        View::Diff => "diff",
-        View::File => "file",
-    };
-    // Over the edits of a dialog the lines are of the selected edit alone, or of the iteration
-    // the dialog was started in; over a tour, the whole file at the end of its iteration.
-    let stop = screen.selected_stop().map(|(tour, stop)| {
-        let at = screen
-            .iteration_number(tour.iteration)
-            .map_or_else(String::new, |number| format!(" at #{number}"));
-        format!("{} (file{at})", stop.file)
-    });
-    let title = match screen.panel() {
-        Panel::Tours(_) => stop.unwrap_or_else(|| "Tour".to_owned()),
-        Panel::Edits(_) => match screen.selected_edit() {
-            Some(row) => {
-                let of = if row.edit.is_some() {
-                    " of the edit"
-                } else {
-                    ""
-                };
-                row.file.map_or_else(
-                    || "Edit".to_owned(),
-                    |file| format!("{} ({view}{of})", file.path),
-                )
-            }
-            None => "Edit".to_owned(),
-        },
-        Panel::Dialogs => screen.selected_file().map_or_else(
-            || "Diff".to_owned(),
-            |file| format!("{} ({view})", file.path),
-        ),
-    };
-    let focused = screen.focus() == Focus::Diff;
-    let cursor = screen.cursor();
-    let marks = screen.marks();
-    let selected = screen.selected_lines();
-    let selection = screen.selection();
-    let within = |lines: &Option<RangeInclusive<usize>>, index| {
-        lines.as_ref().is_some_and(|lines| lines.contains(&index))
-    };
-    // The frame takes a column on each side.
-    let width = usize::from(area.width.saturating_sub(2));
-    let shown: Vec<Vec<Line>> = screen
-        .lines()
-        .iter()
-        .zip(marks)
-        .enumerate()
-        .map(|(index, (line, mark))| {
-            let pointer = pointer_span(index == cursor, focused);
-            let mark = mark_span(mark, within(&selected, index));
-            let gutter = pointer.width() + mark.width();
-            let tint = if within(&selection, index) {
-                Some(Tint {
-                    line: SELECTION,
-                    words: SELECTION,
-                })
-            } else {
-                line_tint(line, tints)
-            };
-            // The line under the cursor keeps its colours: a background would fight those of
-            // the code.
-            let style = if index == cursor && focused {
-                Style::new().add_modifier(Modifier::BOLD)
-            } else {
-                Style::new()
-            };
-
-            let rows = line_rows(
-                line,
-                screen.pieces(index),
-                width.saturating_sub(gutter),
-                tint,
-            );
-            rows.into_iter()
-                .enumerate()
-                .map(|(row, code)| {
-                    let pointer = if row == 0 {
-                        pointer.clone()
-                    } else {
-                        pointer_span(false, focused)
-                    };
-                    let mut spans = vec![pointer, mark.clone()];
-                    spans.extend(code);
-                    Line::from(spans).patch_style(style)
-                })
-                .collect()
-        })
-        .collect();
-
-    // The note of a stop takes rows of its own above the line it stands at. Each line is
-    // known by its first and its last row.
-    let mut note = screen
-        .stop_note()
-        .map(|(at, note)| (at.min(shown.len()), note_rows(note, width)));
-    let note_at = note.as_ref().map(|(at, _)| *at);
-    let mut note_row = 0;
-    let mut lines = Vec::new();
-    let mut rows_of = Vec::with_capacity(shown.len());
-    for (index, rows) in shown.into_iter().enumerate() {
-        if note_at == Some(index)
-            && let Some((_, note)) = note.take()
-        {
-            note_row = lines.len();
-            lines.extend(note);
-        }
-        rows_of.push((lines.len(), lines.len() + rows.len().max(1) - 1));
-        lines.extend(rows);
-    }
-    if let Some((_, note)) = note {
-        note_row = lines.len();
-        lines.extend(note);
-    }
-
-    // The frame takes a row above and below. The cursor stays in sight with the margin around
-    // it; on the line the note stands at, the note does too. A line taller than the column
-    // shows from its start.
-    let height = usize::from(area.height.saturating_sub(2)).max(1);
-    let margin = SCROLL_MARGIN.min(height.saturating_sub(1) / 2);
-    let (first_row, bottom) = rows_of.get(cursor).copied().unwrap_or((0, 0));
-    let top = if note_at == Some(cursor) {
-        note_row
-    } else {
-        first_row
-    };
-    let stop = screen.stop_place();
-    let view = screen.view();
-    if stop.is_some() && stop != scroll.stop {
-        scroll.first = top.saturating_sub(margin);
-    } else {
-        if let Some((last_view, row)) = scroll.view
-            && last_view != view
-        {
-            scroll.first = top.saturating_sub(row);
-        }
-        if top < scroll.first + margin {
-            scroll.first = top.saturating_sub(margin);
-        } else if bottom + margin >= scroll.first + height {
-            scroll.first = (bottom + margin + 1)
-                .min(lines.len())
-                .saturating_sub(height)
-                .min(top);
-        }
-    }
-    scroll.stop = stop;
-    scroll.view = Some((view, top.saturating_sub(scroll.first)));
-
-    let offset = u16::try_from(scroll.first).unwrap_or(u16::MAX);
-    let paragraph = Paragraph::new(lines)
-        .block(column(&title, focused))
-        .scroll((offset, 0));
-    frame.render_widget(paragraph, area);
-}
-
-/// Returns the rows of the note of a stop in lines `width` wide: an empty row, the note
-/// wrapped, an empty row, all on the bar of the stop. The note starts where the numbers of the
-/// lines do, with `▸`, in the colour of the bar: placed and coloured unlike the code, it is
-/// not read as a line of it.
-fn note_rows(note: &str, width: usize) -> Vec<Line<'static>> {
-    let row = |marker: &'static str, text: Span<'static>| {
-        Line::from(vec![
-            Span::raw("  "),
-            "▐▌".fg(ACCENT).bold(),
-            marker.fg(ACCENT),
-            text,
-        ])
-    };
-    let empty = || row("", Span::raw(""));
-
-    let mut rows = vec![empty()];
-    for (index, text) in wrapped(note, width.saturating_sub(NOTE_INDENT))
-        .into_iter()
-        .enumerate()
-    {
-        let marker = if index == 0 { "  ▸ " } else { "    " };
-        rows.push(row(marker, text.fg(ACCENT).italic()));
-    }
-    rows.push(empty());
-
-    rows
-}
-
-/// Returns the column in front of a line that points to it when it is `under_cursor`: bright
-/// when the lines are `focused`, dim otherwise; spaces for another line. It keeps the
-/// background of the terminal, as the bar of dialogs does.
-fn pointer_span(under_cursor: bool, focused: bool) -> Span<'static> {
-    let span = match (under_cursor, focused) {
-        (false, _) => Span::raw("  "),
-        (true, true) => "❯ ".fg(ACCENT).bold(),
-        (true, false) => "❯ ".dim(),
-    };
-
-    span.bg(Color::Reset)
-}
-
-/// Returns the bar in front of a line with the dialogs in state `mark`, a thick one when the
-/// line is of the `selected` dialog; spaces when there is none.
-///
-/// The selected dialog stands out by its bar alone: a background would hide the colours of the
-/// diff and of the code. The bar keeps the background of the terminal under the selection.
-fn mark_span(mark: Option<DialogState>, selected: bool) -> Span<'static> {
-    let bar = if selected { "▐▌" } else { "│ " };
-    let span = match mark {
-        None => Span::raw("  "),
-        Some(DialogState::Open) => bar.fg(ACCENT).bold(),
-        Some(DialogState::Closed) => bar.dark_gray(),
-    };
-
-    span.bg(Color::Reset)
-}
-
-/// Returns the backgrounds of `line` among `tints`; `None` for a line that did not change.
-fn line_tint(line: &ShownLine, tints: Option<Tints>) -> Option<Tint> {
-    match line {
-        ShownLine::Removed { .. } => Some(tints?.removed),
-        ShownLine::Added { .. } | ShownLine::File { changed: true, .. } => Some(tints?.added),
-        _ => None,
-    }
-}
-
-/// Returns the rows of `line` of a file in `width` cells, its code in `pieces` by kind: its
-/// head, the numbers and the sign, then the code, which wraps under its start. With `tint` the
-/// rows have its backgrounds, to their end.
-fn line_rows(
-    line: &ShownLine,
-    pieces: &[Piece],
-    width: usize,
-    tint: Option<Tint>,
-) -> Vec<Vec<Span<'static>>> {
-    let (head, code) = shown_line(line, pieces, tint.map(|tint| tint.words));
-    let head_width = head.width();
-    let code_width = width.saturating_sub(head_width);
-
-    code_rows(&code, code_width)
-        .into_iter()
-        .enumerate()
-        .map(|(row, code)| {
-            let head = if row == 0 {
-                head.clone()
-            } else {
-                Span::raw(" ".repeat(head_width))
-            };
-            let mut spans = vec![head];
-            spans.extend(code);
-            if let Some(tint) = tint {
-                let used: usize = spans.iter().map(Span::width).sum();
-                spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
-                for span in &mut spans {
-                    span.style.bg = span.style.bg.or(Some(tint.line));
-                }
-            }
-            spans
-        })
-        .collect()
-}
-
-/// Returns how `line` of a file is drawn: its head, the numbers and the sign, and its code in
-/// `pieces` by kind; the code is drawn without colours when there are none. The words that
-/// changed in it have the background `words`. A note and the head of a hunk have no head: they
-/// are all code.
-///
-/// What the line is in the diff shows in the colour of its numbers and sign too: the code keeps
-/// the colours of its kinds.
-fn shown_line(
-    line: &ShownLine,
-    pieces: &[Piece],
-    words: Option<Color>,
-) -> (Span<'static>, Vec<Span<'static>>) {
-    let (head, text, changed, colour) = match line {
-        ShownLine::Note(text) => return (Span::raw(""), vec![text.clone().dim().italic()]),
-        ShownLine::Hunk(text) => return (Span::raw(""), vec![text.clone().cyan()]),
-        ShownLine::Context { old, new, text } => {
-            (format!("{old:>4} {new:>4}   "), text, &[][..], None)
-        }
-        ShownLine::File { new, text, changed } => {
-            let colour = changed.then_some(Color::Green);
-            let sign = if *changed { '+' } else { ' ' };
-            (format!("{new:>4} {sign} "), text, &[][..], colour)
-        }
-        ShownLine::Removed { old, text, words } => (
-            format!("{old:>4}      - "),
-            text,
-            words.as_slice(),
-            Some(Color::Red),
-        ),
-        ShownLine::Added { new, text, words } => (
-            format!("     {new:>4} + "),
-            text,
-            words.as_slice(),
-            Some(Color::Green),
-        ),
-    };
-
-    let head = match colour {
-        Some(colour) => head.fg(colour),
-        None => Span::raw(head),
-    };
-    // What the pieces do not cover is drawn too, without a colour.
-    let rest = Piece {
-        kind: None,
-        len: text.len(),
-    };
-    let mut code = Vec::new();
-    let mut start = 0;
-    for piece in pieces.iter().chain([&rest]) {
-        // The last piece takes the line break too, which `text` is without.
-        let end = (start + piece.len).min(text.len());
-        // A piece is cut where a changed word starts or ends in it.
-        let mut cuts: Vec<usize> = changed
-            .iter()
-            .flat_map(|word| [word.start, word.end])
-            .filter(|cut| (start + 1..end).contains(cut))
-            .collect();
-        cuts.insert(0, start);
-        cuts.push(end);
-        for cut in cuts.windows(2) {
-            let part = text.get(cut[0]..cut[1]).unwrap_or_default();
-            let mut style = piece.kind.map_or_else(Style::new, kind_style);
-            if changed.iter().any(|word| word.contains(&cut[0])) {
-                style.bg = words;
-            }
-            code.push(Span::styled(diff::shown(part), style));
-        }
-        start = end;
-    }
-
-    (head, code)
-}
-
-/// Returns `code` in rows of at most `width` cells; a row breaks anywhere, as code has no
-/// words to keep whole. Code that fits, and no code, is a single row.
-fn code_rows(code: &[Span<'_>], width: usize) -> Vec<Vec<Span<'static>>> {
-    let width = width.max(1);
-    let mut rows = vec![Vec::new()];
-    let mut used = 0;
-    for span in code {
-        for grapheme in span.styled_graphemes(Style::new()) {
-            let cells = Span::raw(grapheme.symbol).width();
-            if used > 0 && used + cells > width {
-                rows.push(Vec::new());
-                used = 0;
-            }
-            used += cells;
-            let row: &mut Vec<Span<'static>> = rows.last_mut().expect("there is always a row");
-            match row.last_mut() {
-                Some(last) if last.style == grapheme.style => {
-                    last.content.to_mut().push_str(grapheme.symbol);
-                }
-                _ => row.push(Span::styled(grapheme.symbol.to_owned(), grapheme.style)),
-            }
-        }
-    }
-
-    rows
-}
-
-/// Returns how code of `kind` is drawn. Code of no kind has the colour of the text.
-///
-/// A comment is dimmed rather than grey: grey is the background of the selected dialog.
-fn kind_style(kind: Kind) -> Style {
-    match kind {
-        Kind::Keyword => Style::new().fg(Color::Magenta),
-        Kind::Type => Style::new().fg(Color::Cyan),
-        Kind::String => Style::new().fg(Color::Green),
-        Kind::Constant => Style::new().fg(Color::Yellow),
-        Kind::Comment => Style::new().add_modifier(Modifier::DIM | Modifier::ITALIC),
-    }
 }
 
 /// Draws the list of iterations in `area`: a row each, with its number, how many of the files
 /// it changed are reviewed, a check when all are, and how many of its dialogs are open.
 fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
     // The rows of a selected range are marked as the selected lines are: they make one diff.
-    let range = screen.span_rows().filter(|rows| rows.start() != rows.end());
+    let iterations = screen.iterations();
+    let range = iterations.rows().filter(|rows| rows.start() != rows.end());
     // Above the iterations, where the next one comes: a row nothing selects.
     let agent = agent_row(screen);
     let head = usize::from(agent.is_some());
     let items: Vec<ListItem> = agent
         .into_iter()
         .chain(
-            screen
-                .iterations()
+            iterations
+                .list()
                 .iter()
                 .enumerate()
                 .map(|(index, iteration)| {
@@ -1368,7 +879,7 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
     let block = column(&title, focused)
         .title_bottom(keys)
         .padding(Padding::top(1));
-    if screen.iterations().is_empty() {
+    if iterations.list().is_empty() {
         let empty = items
             .into_iter()
             .chain([ListItem::new("no iterations yet".dim())]);
@@ -1376,60 +887,51 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
         return;
     }
 
-    let selected = screen
-        .selected_iteration()
-        .and_then(|selected| position(screen.iterations(), selected))
-        .map(|index| index + head);
+    let selected = iterations.selected_row().map(|index| index + head);
     let list = list(items, block, highlight(focused));
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-/// Returns what takes the place of the status line: the question whether to leave, to delete a
-/// tour, or about the agent, while it stands; otherwise the notice the reviewer has not put
-/// away.
+/// Returns what takes the place of the status line: the question that stands, otherwise the
+/// notice the reviewer has not put away.
 fn status_words(screen: &Screen) -> Option<String> {
-    if let Some(key) = screen.quitting() {
-        let key = match key {
-            Quit::Q => "q",
-            Quit::Escape => "Esc",
-        };
-        let agent = if screen.service() == Doing::Nothing {
-            ""
-        } else {
-            " The agent at work is stopped then."
-        };
-        return Some(format!(
-            "Leave the review?{agent} {key} again to leave, any other key to stay"
-        ));
-    }
-    if let Some(tour) = screen.tours().deleting() {
-        return Some(format!(
-            "Delete the tour \"{}\"? y to delete, any other key to keep",
-            tour.question
-        ));
-    }
-    match screen.agent_question() {
-        Some(AgentQuestion::Stop) if screen.service() == Doing::Stopping => {
-            return Some(
-                "The agent is stopping. End it without waiting? y to end, any other key to wait"
-                    .to_owned(),
-            );
-        }
-        Some(AgentQuestion::Stop) => {
-            return Some("Stop the agent? y to stop, any other key to let it work".to_owned());
-        }
-        Some(AgentQuestion::Abandon) => {
-            return Some(
-                "An agent has not ended its turn. If it was interrupted, y closes its iteration \
-                 and sends the dialogs; if it is at work, any other key and wait"
-                    .to_owned(),
-            );
-        }
-        None => {}
-    }
+    screen
+        .question()
+        .and_then(|question| question_words(screen, question))
+        .or_else(|| screen.notice().map(|notice| format!("{notice} · Esc")))
+}
 
-    screen.notice().map(|notice| format!("{notice} · Esc"))
+/// Returns the words of `question`; `None` when what it is about is gone.
+fn question_words(screen: &Screen, question: Question) -> Option<String> {
+    Some(match question {
+        Question::Leave(key) => {
+            let key = match key {
+                Quit::Q => "q",
+                Quit::Escape => "Esc",
+            };
+            let agent = if screen.service() == Doing::Nothing {
+                ""
+            } else {
+                " The agent at work is stopped then."
+            };
+            format!("Leave the review?{agent} {key} again to leave, any other key to stay")
+        }
+        Question::DeleteTour(tour) => format!(
+            "Delete the tour \"{}\"? y to delete, any other key to keep",
+            screen.tours().get(tour)?.question
+        ),
+        Question::StopAgent if screen.service() == Doing::Stopping => {
+            "The agent is stopping. End it without waiting? y to end, any other key to wait"
+                .to_owned()
+        }
+        Question::StopAgent => "Stop the agent? y to stop, any other key to let it work".to_owned(),
+        Question::Abandon => {
+            "An agent has not ended its turn. If it was interrupted, y closes its iteration \
+             and sends the dialogs; if it is at work, any other key and wait"
+                .to_owned()
+        }
+    })
 }
 
 /// Draws the status line in `area`: `words`, a question or a notice by rows, when there are
@@ -1462,8 +964,8 @@ fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen, words: Vec<String
         spans.push(
             format!(
                 " {} files · {} ignored · db {}",
-                grouped(footprint.tracked),
-                grouped(footprint.ignored),
+                text::grouped(footprint.tracked),
+                text::grouped(footprint.ignored),
                 bytes(footprint.bytes)
             )
             .dim(),
@@ -1477,19 +979,6 @@ fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen, words: Vec<String
     if !screen.help() {
         frame.render_widget(Line::from("? help ".dim()).right_aligned(), area);
     }
-}
-
-/// Returns `number` with its digits in groups of three, as "1 234 567".
-fn grouped(number: usize) -> String {
-    let digits = number.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(' ');
-        }
-        grouped.push(digit);
-    }
-    grouped
 }
 
 /// Returns `bytes` in the largest unit that keeps the number at 1 or more, with one decimal
@@ -1530,25 +1019,77 @@ fn agent_row(screen: &Screen) -> Option<ListItem<'static>> {
     Some(ListItem::new(format!("{spinner:<4}   {words}").fg(ACCENT)))
 }
 
-/// Draws the list of files of the selected iteration in `area`.
+/// Draws the list of files of the selected iteration in `area`: two rows each. The first has the
+/// name and then, dim, as much of the end of its directory as fits; the directories stand one
+/// under another, except that of a name over half the row. The second, dim under the name, tells
+/// how many lines are added and removed, or has a dash when the file has no diff.
 fn draw_files(frame: &mut Frame, area: Rect, screen: &Screen) {
-    let items: Vec<ListItem> = screen
-        .files()
-        .iter()
-        .map(|file| {
-            ListItem::new(format!(
-                "{} {} {}",
-                reviewed_mark(screen.is_reviewed(&file.path)),
-                status_letter(file.status),
-                file.path
-            ))
-        })
-        .collect();
-
+    /// Is how many cells stand between the name and the directory.
+    const GAP: usize = 2;
+    /// Is how many cells are too few for a part of the directory to tell anything.
+    const SCRAP: usize = 5;
+    /// Is how many cells the mark and the letter take in front of the name.
+    const MARKS: usize = 4;
     let focused = screen.focus() == Focus::Files;
     let selected = screen
         .selected_file()
         .and_then(|selected| position(screen.files(), selected));
+    // The frame takes a column on each side, and the list one for the selected row.
+    let width = usize::from(area.width).saturating_sub(2 + 1 + MARKS);
+    let names: Vec<(String, String)> = screen
+        .files()
+        .iter()
+        .map(|file| file.path.dir_and_name())
+        .collect();
+    let name_width = names
+        .iter()
+        .map(|(_, name)| cells(name))
+        .filter(|cells| *cells <= width / 2)
+        .max()
+        .unwrap_or_default();
+    let items: Vec<ListItem> = screen
+        .files()
+        .iter()
+        .zip(&names)
+        .enumerate()
+        .map(|(index, (file, (dir, name)))| {
+            let name = short_name(name, width);
+            let gap = name_width.saturating_sub(cells(&name)) + GAP;
+            let left = width.saturating_sub(cells(&name) + gap);
+            let dir = if cells(dir) > left && left <= SCRAP {
+                String::new()
+            } else {
+                end_of_path(dir, left)
+            };
+            let under_name = Span::raw(" ".repeat(MARKS));
+            let mut count = match screen.count(index) {
+                Some(count) => vec![
+                    under_name,
+                    format!("+{}", count.added).fg(Color::Green).dim(),
+                    Span::raw(" "),
+                    format!("-{}", count.removed).fg(Color::Red).dim(),
+                ],
+                None => vec![under_name, "—".dim()],
+            };
+            let mut name = vec![
+                Span::raw(format!(
+                    "{} {} {name}{}",
+                    reviewed_mark(screen.is_reviewed(&file.path)),
+                    status_letter(file.status),
+                    " ".repeat(gap)
+                )),
+                dir.dim(),
+            ];
+            // A style of its own in a reversed row is a spot of another background.
+            if focused && selected == Some(index) {
+                for span in name.iter_mut().chain(&mut count) {
+                    span.style = Style::new();
+                }
+            }
+            ListItem::new(vec![Line::from(name), Line::from(count)])
+        })
+        .collect();
+
     let list = list(items, column("Changed files", focused), highlight(focused));
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, area, &mut state);

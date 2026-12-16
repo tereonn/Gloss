@@ -246,11 +246,9 @@ impl Compose {
             return;
         };
 
-        let draft = modal.draft();
-        if modal.input.is_empty() || modal.editing.is_some() {
-            self.drafts.remove(&draft);
-        } else {
-            self.drafts.insert(draft, modal.input);
+        // The draft the window was opened with was taken out then.
+        if !modal.input.is_empty() && modal.editing.is_none() {
+            self.drafts.insert(modal.draft(), modal.input);
         }
     }
 
@@ -272,7 +270,6 @@ impl Compose {
 
         let modal = self.modal.take()?;
         if text.is_empty() {
-            self.drafts.remove(&modal.draft());
             return None;
         }
 

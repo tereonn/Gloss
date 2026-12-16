@@ -1,12 +1,12 @@
 //! How a file changed in an iteration is shown, as lines: the diff between the states before and
-//! after it, or the whole file at its end with the changed lines marked; and where a dialog on
+//! after it, with a few lines around each change or with the whole file; and where a dialog on
 //! each of those lines points. Where lines went later is `follow`; the form the agent reads
 //! them in is `dialog`'s.
 
 use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
 
-use similar::{ChangeTag, DiffableStr, InlineChangeOptions, TextDiff};
+use similar::{ChangeTag, DiffOp, DiffTag, DiffableStr, InlineChangeOptions, TextDiff};
 
 use crate::deps::storage::Versions;
 use crate::record::{self, Content, Status};
@@ -23,10 +23,13 @@ const ALIKE: f32 = 0.25;
 /// not hold the screen. Past it they are told less precisely.
 const WORDS_TIME: Duration = Duration::from_millis(100);
 
-/// Is a line shown for a file: of its diff, or of the whole file.
+/// Is the note in place of a file that became ignored.
+const IGNORED: &str = "ignored from this iteration on: gloss no longer follows the file";
+
+/// Is a line shown for a file.
 ///
 /// The text of a line of the file is as the file has it, without its line break: the agent
-/// copies it into its edits. How it is drawn is [`shown`].
+/// copies it into its edits.
 pub enum ShownLine {
     /// Is a line in place of the diff, telling why there is none.
     Note(String),
@@ -54,19 +57,12 @@ pub enum ShownLine {
         text: String,
         words: Vec<Range<usize>>,
     },
-    /// Is a line of the whole file at the end of the iteration, with its number there and
-    /// whether the iteration changed it.
-    File {
-        new: usize,
-        text: String,
-        changed: bool,
-    },
 }
 
 impl ShownLine {
     /// Returns where a dialog on this line points: a removed line by its number before the
-    /// iteration; an added line, a line both states have and a line of the whole file by their
-    /// number after it. A note and the head of a hunk give `None`: nothing points to them.
+    /// iteration; an added line and a line both states have by their number after it. A note
+    /// and the head of a hunk give `None`: nothing points to them.
     pub fn anchor(&self) -> Option<LineRef> {
         match self {
             ShownLine::Note(_) | ShownLine::Hunk(_) => None,
@@ -74,14 +70,45 @@ impl ShownLine {
                 side: Side::Before,
                 line: *old,
             }),
-            ShownLine::Context { new, .. }
-            | ShownLine::Added { new, .. }
-            | ShownLine::File { new, .. } => Some(LineRef {
+            ShownLine::Context { new, .. } | ShownLine::Added { new, .. } => Some(LineRef {
                 side: Side::After,
                 line: *new,
             }),
         }
     }
+}
+
+/// Is how many lines a diff has of each kind; a line changed in place is one added and one
+/// removed.
+#[derive(Clone, Copy)]
+pub struct Count {
+    /// Is how many are added.
+    pub added: usize,
+    /// Is how many are removed.
+    pub removed: usize,
+}
+
+/// Returns how many lines the diff [`lines`] returns has added and removed; `None` when it has a
+/// note in place of lines, because the file became ignored or a side's content is not kept.
+pub fn count(status: Status, versions: &Versions) -> Option<Count> {
+    if matches!(status, Status::Ignored) {
+        return None;
+    }
+    let before = text_of(versions.before.as_ref()).ok()?;
+    let after = text_of(versions.after.as_ref()).ok()?;
+
+    let diff = TextDiff::from_lines(&before, &after);
+    let changed = diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal);
+    Some(changed.fold(
+        Count {
+            added: 0,
+            removed: 0,
+        },
+        |count, op| Count {
+            added: count.added + op.new_range().len(),
+            removed: count.removed + op.old_range().len(),
+        },
+    ))
 }
 
 /// Returns the diff of a file with `status` between its `versions`.
@@ -103,15 +130,13 @@ pub fn lines_with_words(status: Status, versions: &Versions) -> Vec<ShownLine> {
 /// Returns what [`lines`] returns, and what [`lines_with_words`] does when `with_words`.
 fn lines_of(status: Status, versions: &Versions, with_words: bool) -> Vec<ShownLine> {
     if matches!(status, Status::Ignored) {
-        return vec![ShownLine::Note(
-            "ignored from this iteration on: gloss no longer follows the file".to_owned(),
-        )];
+        return vec![ShownLine::Note(IGNORED.to_owned())];
     }
 
     let before = text_of(versions.before.as_ref());
     let after = text_of(versions.after.as_ref());
     match (before, after) {
-        (Ok(before), Ok(after)) => diff(&before, &after, with_words),
+        (Ok(before), Ok(after)) => hunks(&before, &after, with_words),
         (before, after) => [("before", before), ("after", after)]
             .into_iter()
             .filter_map(|(side, text)| {
@@ -124,7 +149,7 @@ fn lines_of(status: Status, versions: &Versions, with_words: bool) -> Vec<ShownL
 
 /// Returns where a dialog on each line of the whole diff of `versions` points, in order: every
 /// line of both sides, removed ones too, without hunks; empty when a side's content is not
-/// kept. A shown line, of the diff or of the whole file, has its anchor among them.
+/// kept. A shown line has its anchor among them.
 pub fn whole_anchors(versions: &Versions) -> Vec<Option<LineRef>> {
     let (Ok(before), Ok(after)) = (
         text_of(versions.before.as_ref()),
@@ -148,38 +173,27 @@ pub fn whole_anchors(versions: &Versions) -> Vec<Option<LineRef>> {
         .collect()
 }
 
-/// Returns the whole file with `status` at the end of the iteration, from its `versions`, with
-/// the lines the iteration changed marked.
+/// Returns what [`lines_with_words`] returns, but with the whole file around the changes instead
+/// of a few lines, and so without the heads of hunks.
 ///
-/// A file that became ignored or was deleted has no content at the end, so it gets a note; so
-/// does an end whose content is not kept.
+/// When only the end is kept, all its lines are added ones.
 pub fn file_lines(status: Status, versions: &Versions) -> Vec<ShownLine> {
-    let note = match status {
-        Status::Ignored => Some("ignored from this iteration on: gloss no longer follows the file"),
-        Status::Deleted => Some("deleted in this iteration"),
-        _ => None,
-    };
-    if let Some(note) = note {
-        return vec![ShownLine::Note(note.to_owned())];
+    if matches!(status, Status::Ignored) {
+        return vec![ShownLine::Note(IGNORED.to_owned())];
     }
 
     let after = match text_of(versions.after.as_ref()) {
         Ok(after) => after,
         Err(note) => return vec![ShownLine::Note(note)],
     };
-    // A side whose content is not kept counts as empty: every line is then changed.
     let before = text_of(versions.before.as_ref()).unwrap_or_default();
 
-    let lines: Vec<ShownLine> = TextDiff::from_lines(&before, &after)
-        .iter_all_changes()
-        .filter_map(|change| {
-            let new = change.new_index()? + 1;
-            Some(ShownLine::File {
-                new,
-                text: unbroken(change.value()),
-                changed: change.tag() == ChangeTag::Insert,
-            })
-        })
+    let diff = TextDiff::from_lines(&before, &after);
+    let words_until = Some(Instant::now() + WORDS_TIME);
+    let lines: Vec<ShownLine> = diff
+        .ops()
+        .iter()
+        .flat_map(|op| op_lines(&diff, op, words_until))
         .collect();
 
     if lines.is_empty() {
@@ -218,12 +232,10 @@ pub fn broken(text: &str) -> Vec<String> {
 
 /// Returns the hunks of the line diff between `before` and `after`, with numbers from 1, and
 /// with the words that differ in the replaced lines when `with_words`.
-fn diff(before: &str, after: &str, with_words: bool) -> Vec<ShownLine> {
+fn hunks(before: &str, after: &str, with_words: bool) -> Vec<ShownLine> {
     let diff = TextDiff::from_lines(before, after);
     let mut lines = Vec::new();
-    let mut words_of = InlineChangeOptions::new();
-    words_of.min_ratio(ALIKE).semantic_cleanup(true);
-    let deadline = Some(Instant::now() + WORDS_TIME);
+    let words_until = with_words.then(|| Instant::now() + WORDS_TIME);
 
     for group in diff.grouped_ops(CONTEXT) {
         let (Some(first), Some(last)) = (group.first(), group.last()) else {
@@ -237,28 +249,7 @@ fn diff(before: &str, after: &str, with_words: bool) -> Vec<ShownLine> {
             hunk_range(&new)
         )));
 
-        for op in &group {
-            if !with_words {
-                lines.extend(diff.iter_changes(op).map(|change| {
-                    let numbers = (change.old_index(), change.new_index());
-                    changed_line(change.tag(), numbers, change.value(), Vec::new())
-                }));
-                continue;
-            }
-            for change in diff.iter_inline_changes_with_options_deadline(op, words_of, deadline) {
-                let mut text = String::new();
-                let mut words = Vec::new();
-                for (differs, part) in change.values() {
-                    let start = text.len();
-                    text.push_str(part);
-                    if *differs {
-                        words.push(start..text.len());
-                    }
-                }
-                let numbers = (change.old_index(), change.new_index());
-                lines.push(changed_line(change.tag(), numbers, &text, words));
-            }
-        }
+        lines.extend(group.iter().flat_map(|op| op_lines(&diff, op, words_until)));
     }
 
     if lines.is_empty() {
@@ -267,7 +258,44 @@ fn diff(before: &str, after: &str, with_words: bool) -> Vec<ShownLine> {
     lines
 }
 
-/// Returns the line of a hunk with `text`, of the kind `tag`, with its `numbers` from 0 before and
+/// Returns the lines of `op`, a step of `diff`: lines kept, removed, added or replaced by others.
+/// The words that differ in the replaced ones are looked for until `words_until`, or not at all
+/// when there is no such time.
+fn op_lines(
+    diff: &TextDiff<'_, '_, str>,
+    op: &DiffOp,
+    words_until: Option<Instant>,
+) -> Vec<ShownLine> {
+    if words_until.is_none() || op.tag() != DiffTag::Replace {
+        return diff
+            .iter_changes(op)
+            .map(|change| {
+                let numbers = (change.old_index(), change.new_index());
+                changed_line(change.tag(), numbers, change.value(), Vec::new())
+            })
+            .collect();
+    }
+
+    let mut words_of = InlineChangeOptions::new();
+    words_of.min_ratio(ALIKE).semantic_cleanup(true);
+    diff.iter_inline_changes_with_options_deadline(op, words_of, words_until)
+        .map(|change| {
+            let mut text = String::new();
+            let mut words = Vec::new();
+            for (differs, part) in change.values() {
+                let start = text.len();
+                text.push_str(part);
+                if *differs {
+                    words.push(start..text.len());
+                }
+            }
+            let numbers = (change.old_index(), change.new_index());
+            changed_line(change.tag(), numbers, &text, words)
+        })
+        .collect()
+}
+
+/// Returns the line of a diff with `text`, of the kind `tag`, with its `numbers` from 0 before and
 /// after, and the parts of it that differ, `words`.
 fn changed_line(
     tag: ChangeTag,
@@ -288,11 +316,11 @@ fn changed_line(
 
 /// Returns the hunks of the line diff between `before` and `after` as git writes them.
 pub fn changed(before: &str, after: &str) -> String {
-    diff(before, after, false)
+    hunks(before, after, false)
         .iter()
         .map(|line| match line {
             ShownLine::Hunk(text) | ShownLine::Note(text) => format!("{text}\n"),
-            ShownLine::Context { text, .. } | ShownLine::File { text, .. } => format!(" {text}\n"),
+            ShownLine::Context { text, .. } => format!(" {text}\n"),
             ShownLine::Removed { text, .. } => format!("-{text}\n"),
             ShownLine::Added { text, .. } => format!("+{text}\n"),
         })
@@ -324,11 +352,6 @@ fn hunk_range(range: &Range<usize>) -> String {
     } else {
         format!("{},{}", range.start + 1, range.len())
     }
-}
-
-/// Returns `line` as it is shown: without its line break, tabs as four spaces.
-pub fn shown(line: &str) -> String {
-    unbroken(line).replace('\t', "    ")
 }
 
 /// Returns `line` without its line break.

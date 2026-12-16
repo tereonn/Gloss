@@ -72,17 +72,17 @@ impl Project {
 
     /// Returns the database file of the history.
     pub fn database(&self) -> PathBuf {
-        self.root.join(GLOSS_DIR).join(DATABASE)
+        self.service_dir().join(DATABASE)
     }
 
     /// Returns the file of gloss's own ignore rules.
     pub fn ignore_file(&self) -> PathBuf {
-        self.root.join(GLOSS_DIR).join(GLOSSIGNORE)
+        self.service_dir().join(GLOSSIGNORE)
     }
 
     /// Returns the log file of the hook.
     pub fn log_file(&self) -> PathBuf {
-        self.root.join(GLOSS_DIR).join(LOG_FILE)
+        self.service_dir().join(LOG_FILE)
     }
 
     /// Disconnects the project: removes the service directory with everything in it.
@@ -91,7 +91,7 @@ impl Project {
     ///
     /// Returns the error of the file system; part of the directory may be left then.
     pub fn remove(self, fs: &impl Fs) -> io::Result<()> {
-        fs.remove_dir_all(&self.root.join(GLOSS_DIR))
+        fs.remove_dir_all(&self.service_dir())
     }
 }
 
@@ -149,6 +149,11 @@ pub fn stage<F: Fs>(fs: &F, root: &Path) -> io::Result<Option<Staging<F::Lock>>>
 }
 
 impl<L> Staging<L> {
+    /// Returns the root of the project being connected.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Creates the temporary directory, which keeps itself out of git.
     ///
     /// # Errors
@@ -176,7 +181,7 @@ impl<L> Staging<L> {
     /// Returns the error of the rename; then everything is abandoned as by
     /// [`Staging::abandon`].
     pub fn commit(self, fs: &impl Fs) -> io::Result<Project> {
-        if let Err(error) = fs.rename(&self.init_dir(), &self.root.join(GLOSS_DIR)) {
+        if let Err(error) = fs.rename(&self.init_dir(), &service_dir(&self.root)) {
             self.abandon(fs);
             return Err(error);
         }

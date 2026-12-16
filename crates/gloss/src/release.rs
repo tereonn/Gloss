@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use crate::deps::programs::Programs;
 
-/// Is the page of the releases.
-const RELEASES: &str = "https://github.com/tereonn/Gloss/releases";
+/// Is the page of the repository of gloss.
+pub const REPOSITORY: &str = "https://github.com/tereonn/Gloss";
 
 /// Is the system this gloss is built for, as the files of a release name it; `None` when
 /// releases have no build for it.
@@ -88,7 +88,11 @@ pub fn newer(programs: &impl Programs) -> Result<Option<Version>, ReleaseError> 
     let target = TARGET.ok_or(ReleaseError::NoBuilds)?;
 
     // The page of the latest release leads to the one of its tag.
-    let page = look(programs, &format!("{RELEASES}/latest"), "%{url_effective}")?;
+    let page = look(
+        programs,
+        &format!("{REPOSITORY}/releases/latest"),
+        "%{url_effective}",
+    )?;
     let version = page
         .rsplit_once("/v")
         .and_then(|(_, version)| Version::parse(version))
@@ -150,7 +154,7 @@ pub fn download(
 
 /// Returns the address of the archive of `version` for `target`.
 fn archive_url(version: Version, target: &str) -> String {
-    format!("{RELEASES}/download/v{version}/gloss-v{version}-{target}.{ARCHIVE}")
+    format!("{REPOSITORY}/releases/download/v{version}/gloss-v{version}-{target}.{ARCHIVE}")
 }
 
 /// Asks for `url` without its content, follows where it leads and returns what `curl` knows as

@@ -13,8 +13,7 @@ use crate::path::RelPath;
 use crate::project::Project;
 use crate::reconcile;
 use crate::report_once;
-use crate::text;
-use crate::turn;
+use crate::text::{self, to_agent};
 
 /// Handles the event of the agent read from `input` and returns the text for stdout, if there
 /// is one.
@@ -47,7 +46,7 @@ pub fn run(
             let name = input.event.name().to_owned();
             let handled = match input.event {
                 // The agent learns how to work with gloss where its context starts.
-                Event::Start => Ok(Some(Answer::Instructions(text::instructions(service)))),
+                Event::Start => Ok(Some(Answer::Instructions(to_agent::instructions(service)))),
                 Event::Prompt(text) => {
                     // The prompt of a service conversation is gloss's, not the person's.
                     let text = (!service).then_some(text.as_str());
@@ -95,7 +94,7 @@ fn prompt(
         return Ok(None);
     }
 
-    Ok(Some(Answer::Context(text::pending_dialogs(&pending))))
+    Ok(Some(Answer::Context(to_agent::pending_dialogs(&pending))))
 }
 
 /// Refuses the edit of `paths`, given from `cwd`, when one of them is a file of a dialog that
@@ -129,7 +128,7 @@ fn edit(
         return Ok(None);
     }
 
-    Ok(Some(Answer::Deny(text::edit_refused(&touched))))
+    Ok(Some(Answer::Deny(to_agent::edit_refused(&touched))))
 }
 
 /// Returns which of `paths` are files of dialogs that wait for the agent, by dialog and path.
@@ -183,7 +182,7 @@ fn stop(
     }
     let new = report_once::select(storage, &database, &now.unreadable)?;
     if !new.is_empty() {
-        return Ok(Some(Answer::Block(text::unreadable_paths(
+        return Ok(Some(Answer::Block(to_agent::unreadable_paths(
             &new,
             &project.ignore_file(),
         ))));
@@ -200,17 +199,17 @@ fn stop(
 
         let mut reasons = Vec::new();
         if let Some(dialog) = iteration.taken {
-            reasons.push(text::taken_unanswered(dialog));
+            reasons.push(to_agent::taken_unanswered(dialog));
         }
         if !touched.is_empty() {
-            reasons.push(text::unclaimed_changes(&touched));
+            reasons.push(to_agent::unclaimed_changes(&touched));
         }
         if !reasons.is_empty() {
             storage.hold_stop(&database, iteration.id)?;
             return Ok(Some(Answer::Block(reasons.join("\n\n"))));
         }
     }
-    turn::close(storage, &database, &iteration, now.changes, clock.now_ns())?;
+    storage.close_iteration(&database, iteration.id, clock.now_ns(), now.changes)?;
 
     Ok(None)
 }

@@ -16,6 +16,8 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 # `inline`, `unicode`: which words of a changed line differ.
 similar = { version = "3", features = ["inline", "unicode"] }
 serde_json ={ version = "1.0", features = ["preserve_order"] }
-# Grammars built in; `regex-fancy`: a regex engine in Rust instead of the C Oniguruma.
-syntect ={ version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+# `regex-fancy`: a regex engine in Rust instead of the C Oniguruma.
+syntect ={ version = "5.3", default-features = false, features = ["regex-fancy"] }
 terminal-colorsaurus = "1"
+# The grammars of `bat` for syntect: its own ones are old and lack TypeScript, TOML and others.
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }

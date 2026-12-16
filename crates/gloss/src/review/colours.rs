@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use crate::deps::storage::{ChangedFile, Span, Storage, Versions};
 use crate::diff::{self, ShownLine};
 use crate::path::RelPath;
-use crate::record;
 use crate::syntax::{Piece, Reader};
 use crate::target::Side;
 
@@ -200,7 +199,7 @@ fn wanted(path: &RelPath, versions: &Versions, lines: &[ShownLine]) -> [Option<V
                 let text = diff::text_of(content).unwrap_or_default();
                 let extension = path.extension().unwrap_or_default();
                 Version {
-                    key: format!("{extension} {}", record::hash(text.as_bytes())),
+                    key: format!("{extension} {}", blake3::hash(text.as_bytes())),
                     path: path.clone(),
                     text,
                 }

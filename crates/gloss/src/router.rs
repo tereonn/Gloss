@@ -8,16 +8,37 @@ use crate::init::{self, InitError, Missing};
 use crate::parser::Command;
 use crate::release::{ReleaseError, Version};
 use crate::remove::{self, RemoveError};
-use crate::text::AgentCommand;
+use crate::text::to_agent::{self, AgentCommand};
 use crate::tour::{self, TourError};
 use crate::{hook, review, text, update};
 
 /// Calls the handler of `command` with the implementations of `deps`, prints its result and
 /// returns the exit code.
 pub fn route(command: Command, deps: &Deps) -> i32 {
-    match command {
+    // What could not be printed changes nothing: the command is done by then.
+    match run(command, deps) {
+        Ok(Some(message)) => {
+            let _ = deps.stdio.out(&format!("{message}\n"));
+            0
+        }
+        Ok(None) => 0,
+        Err(refusal) => {
+            let _ = deps.stdio.err(&format!("{refusal}\n"));
+            1
+        }
+    }
+}
+
+/// Calls the handler of `command` with the implementations of `deps` and returns the message
+/// of what it did, if there is anything to say.
+///
+/// # Errors
+///
+/// Returns the message of why the command did not do its work.
+fn run(command: Command, deps: &Deps) -> Result<Option<String>, String> {
+    let message = match command {
         Command::Init { agent, yes } => {
-            let init = init::run(
+            let summary = init::run(
                 &deps.fs,
                 &deps.terminal,
                 &deps.storage,
@@ -25,130 +46,62 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
                 &deps.clock,
                 agent,
                 yes,
-            );
-            match init {
-                Ok(summary) => {
-                    let message = text::init_summary(
-                        summary.agent,
-                        summary.files,
-                        summary.binary,
-                        summary.large,
-                        summary.unreadable,
-                        &summary.hooks_file,
-                        summary.hooks_added,
-                    );
-                    let _ = deps.stdio.out(&message);
-                    0
-                }
-                Err(error) => {
-                    let _ = deps.stdio.err(&format!("{}\n", init_refusal(&error)));
-                    1
-                }
-            }
+            )
+            .map_err(|error| init_refusal(&error))?;
+            text::init_summary(
+                summary.agent,
+                summary.files,
+                summary.binary,
+                summary.large,
+                summary.unreadable,
+                &summary.hooks_file,
+                summary.hooks_added,
+            )
         }
         Command::Review => {
-            let left = review::run(
+            review::run(
                 &deps.fs,
                 &deps.storage,
                 &deps.scope,
                 &deps.clock,
                 deps.programs,
-            );
-            match left {
-                Ok(()) => 0,
-                Err(error) => {
-                    let _ = deps
-                        .stdio
-                        .err(&format!("{}\n", text::review_failed(&error)));
-                    1
-                }
-            }
+            )
+            .map_err(|error| text::review_failed(&error))?;
+            return Ok(None);
         }
-        Command::Update => match update::run(&deps.fs, &deps.programs, &deps.stdio) {
-            Ok(updated) => {
-                let message = text::updated(Version::current(), updated);
-                let _ = deps.stdio.out(&format!("{message}\n"));
-                0
-            }
-            Err(error) => {
-                let _ = deps.stdio.err(&format!("{}\n", update_refusal(&error)));
-                1
-            }
-        },
+        Command::Update => {
+            let updated = update::run(&deps.fs, &deps.programs, &deps.stdio)
+                .map_err(|error| update_refusal(&error))?;
+            text::updated(Version::current(), updated)
+        }
         Command::Remove { yes, forced } => {
-            match remove::run(&deps.fs, &deps.terminal, &deps.storage, yes, forced) {
-                Ok(removed) => {
-                    let message = text::remove_summary(
-                        &removed.root,
-                        &removed.hooks_removed_from,
-                        &removed.hooks_kept_in,
-                    );
-                    let _ = deps.stdio.out(&message);
-                    0
-                }
-                Err(error) => {
-                    let _ = deps.stdio.err(&format!("{}\n", remove_refusal(&error)));
-                    1
-                }
-            }
+            let removed = remove::run(&deps.fs, &deps.terminal, &deps.storage, yes, forced)
+                .map_err(|error| remove_refusal(&error))?;
+            text::remove_summary(
+                &removed.root,
+                &removed.hooks_removed_from,
+                &removed.hooks_kept_in,
+            )
         }
         Command::Hook => {
             // An empty input is not JSON, so a failed read reaches the log as an event that
             // cannot be read.
             let input = deps.stdio.read_input().unwrap_or_default();
-            let answer = hook::run(
+            // The hook always succeeds: there is an answer or there is none.
+            return Ok(hook::run(
                 &deps.fs,
                 &deps.storage,
                 &deps.scope,
                 &deps.clock,
                 deps.programs.started_by_gloss(),
                 &input,
-            );
-            if let Some(answer) = answer {
-                // The hook always succeeds: an answer the agent did not take changes nothing.
-                let _ = deps.stdio.out(&format!("{answer}\n"));
-            }
-            0
+            ));
         }
-        Command::Show { dialog } => match dialog::show(&deps.fs, &deps.storage, &dialog) {
-            Ok(shown) => {
-                let message = text::dialog_shown(
-                    &shown.dialog,
-                    shown.code.as_deref(),
-                    shown.now.as_ref(),
-                    &shown.numbers,
-                    &shown.diffs,
-                    &shown.requests,
-                );
-                let _ = deps.stdio.out(&message);
-                0
-            }
-            Err(error) => {
-                let refusal = dialog_refusal(AgentCommand::Show, &error);
-                let _ = deps.stdio.err(&format!("{refusal}\n"));
-                1
-            }
-        },
+        Command::Show { dialog } => dialog::show(&deps.fs, &deps.storage, &dialog)
+            .map_err(|error| dialog_refusal(AgentCommand::Show, &error))?,
         Command::Take { dialog } => {
-            match dialog::take(&deps.fs, &deps.storage, &deps.scope, &deps.clock, &dialog) {
-                Ok(shown) => {
-                    let message = text::dialog_taken(
-                        &shown.dialog,
-                        shown.code.as_deref(),
-                        shown.now.as_ref(),
-                        &shown.numbers,
-                        &shown.diffs,
-                        &shown.requests,
-                    );
-                    let _ = deps.stdio.out(&message);
-                    0
-                }
-                Err(error) => {
-                    let refusal = dialog_refusal(AgentCommand::Take, &error);
-                    let _ = deps.stdio.err(&format!("{refusal}\n"));
-                    1
-                }
-            }
+            dialog::take(&deps.fs, &deps.storage, &deps.scope, &deps.clock, &dialog)
+                .map_err(|error| dialog_refusal(AgentCommand::Take, &error))?
         }
         Command::Reply { dialog, text } => {
             let replied = dialog::reply(
@@ -158,19 +111,9 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
                 &deps.clock,
                 &dialog,
                 &text,
-            );
-            match replied {
-                Ok(replied) => {
-                    let message = text::replied(replied.dialog, replied.changed.as_deref());
-                    let _ = deps.stdio.out(&format!("{message}\n"));
-                    0
-                }
-                Err(error) => {
-                    let refusal = dialog_refusal(AgentCommand::Reply, &error);
-                    let _ = deps.stdio.err(&format!("{refusal}\n"));
-                    1
-                }
-            }
+            )
+            .map_err(|error| dialog_refusal(AgentCommand::Reply, &error))?;
+            to_agent::replied(replied.dialog, replied.changed.as_deref())
         }
         Command::Tour {
             question,
@@ -185,43 +128,36 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
                 &question,
                 list,
                 &stops,
-            );
-            match made {
-                Ok(made) => {
-                    let message = text::tour_made(made.tour, made.stops, made.in_turn);
-                    let _ = deps.stdio.out(&format!("{message}\n"));
-                    0
-                }
-                Err(error) => {
-                    let _ = deps.stdio.err(&format!("{}\n", tour_refusal(&error)));
-                    1
-                }
-            }
+            )
+            .map_err(|error| tour_refusal(&error))?;
+            to_agent::tour_made(made.tour, made.stops, made.in_turn)
         }
-    }
+    };
+
+    Ok(Some(message))
 }
 
 /// Returns the message of why the tour was not written.
 fn tour_refusal(error: &TourError) -> String {
     match error {
-        TourError::NotConnected => text::agent_not_connected(AgentCommand::Tour),
-        TourError::NoQuestion => text::tour_no_question(),
-        TourError::NoIteration => text::tour_no_iteration(),
-        TourError::Stops(refused) => text::tour_refused(refused),
-        TourError::Io(error) => text::agent_failed(AgentCommand::Tour, error),
+        TourError::NotConnected => to_agent::agent_not_connected(AgentCommand::Tour),
+        TourError::NoQuestion => to_agent::tour_no_question(),
+        TourError::NoIteration => to_agent::tour_no_iteration(),
+        TourError::Stops(refused) => to_agent::tour_refused(refused),
+        TourError::Io(error) => to_agent::agent_failed(AgentCommand::Tour, error),
     }
 }
 
 /// Returns the message of why `command`, a command of a dialog, did nothing.
 fn dialog_refusal(command: AgentCommand, error: &DialogError) -> String {
     match error {
-        DialogError::NotConnected => text::agent_not_connected(command),
-        DialogError::NoDialog(number) => text::no_dialog(command, number),
-        DialogError::Closed(id) => text::dialog_closed(command, *id),
-        DialogError::NoTurn => text::take_no_turn(),
-        DialogError::Taken(id) => text::take_taken(*id),
-        DialogError::Empty => text::reply_empty(),
-        DialogError::Io(error) => text::agent_failed(command, error),
+        DialogError::NotConnected => to_agent::agent_not_connected(command),
+        DialogError::NoDialog(number) => to_agent::no_dialog(command, number),
+        DialogError::Closed(id) => to_agent::dialog_closed(command, *id),
+        DialogError::NoTurn => to_agent::take_no_turn(),
+        DialogError::Taken(id) => to_agent::take_taken(*id),
+        DialogError::Empty => to_agent::reply_empty(),
+        DialogError::Io(error) => to_agent::agent_failed(command, error),
     }
 }
 

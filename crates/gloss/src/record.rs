@@ -188,6 +188,6 @@ fn disappeared(path: &RelPath) -> io::Error {
 ///
 /// It tells whether a file changed without comparing its bytes; for a binary file, whose bytes
 /// are not kept, it is the only way.
-pub fn hash(bytes: &[u8]) -> String {
+fn hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }

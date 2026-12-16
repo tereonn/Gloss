@@ -1,8 +1,8 @@
 //! Splits the text of a file into pieces by the kind of code: keywords, types, strings,
 //! constants, comments.
 //!
-//! Hides how: the grammars of syntect, how the language of a file is found, and how the scopes
-//! of the grammars come down to a few kinds.
+//! Hides how: syntect and the grammars of `bat` it reads, how the language of a file is found,
+//! and how the scopes of the grammars come down to a few kinds.
 
 use std::sync::OnceLock;
 use std::vec;
@@ -140,7 +140,7 @@ fn piece(len: usize, stack: &ScopeStack) -> Piece {
 /// Returns the grammars built in, read once.
 fn syntaxes() -> &'static SyntaxSet {
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
+    SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
 /// Returns [`KINDS`] with the scopes parsed, once.
