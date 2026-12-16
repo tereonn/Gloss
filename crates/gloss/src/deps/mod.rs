@@ -3,6 +3,7 @@
 
 pub mod clock;
 pub mod fs;
+pub mod programs;
 pub mod scope;
 pub mod stdio;
 pub mod storage;
@@ -11,6 +12,7 @@ pub mod tui;
 
 use self::clock::SystemClock;
 use self::fs::OsFs;
+use self::programs::OsPrograms;
 use self::scope::GitScope;
 use self::stdio::OsStdio;
 use self::storage::SqliteStorage;
@@ -33,4 +35,6 @@ pub struct Deps {
     pub terminal: StdTerminal,
     /// Is the standard streams.
     pub stdio: OsStdio,
+    /// Is the other programs of the system.
+    pub programs: OsPrograms,
 }

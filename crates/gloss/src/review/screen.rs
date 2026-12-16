@@ -16,6 +16,7 @@ use crate::deps::storage::{
 };
 use crate::diff::ShownLine;
 use crate::path::RelPath;
+use crate::release::Version;
 use crate::syntax::Piece;
 use crate::target::{LineRef, Side, Target};
 
@@ -285,6 +286,8 @@ pub struct Screen {
     looks: usize,
     /// Is how much the history holds, as of the last look.
     footprint: Option<Footprint>,
+    /// Is the later version of gloss that is out, if any.
+    later: Option<Version>,
     /// Is the key that asked whether to leave; pressed again, it leaves.
     quitting: Option<Quit>,
     /// Is the tours of the active session and the question whether to delete one; `y` deletes
@@ -336,6 +339,7 @@ impl Screen {
             working: false,
             looks: 0,
             footprint: None,
+            later: None,
             quitting: None,
             tours: Tours::default(),
             sessions: None,
@@ -542,6 +546,16 @@ impl Screen {
     /// Returns how much the history holds, as of the last look; `None` before the first.
     pub fn footprint(&self) -> Option<Footprint> {
         self.footprint
+    }
+
+    /// Keeps `later`, the later version of gloss that is out, if any.
+    pub fn set_later(&mut self, later: Option<Version>) {
+        self.later = later;
+    }
+
+    /// Returns the later version of gloss that is out, if any.
+    pub fn later(&self) -> Option<Version> {
+        self.later
     }
 
     /// Returns the key that asked whether to leave, while the question stands.

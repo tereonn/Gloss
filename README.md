@@ -49,8 +49,11 @@ to your `PATH`; no administrator rights are needed.
 
 Open a new terminal afterwards. Both scripts install the latest release and
 check its SHA-256; set `GLOSS_VERSION` (e.g. `v0.1.0`) for another one, or
-`GLOSS_INSTALL_DIR` for another directory. Running a script again updates
-gloss.
+`GLOSS_INSTALL_DIR` for another directory.
+
+To update, run `gloss update`: it replaces itself with the latest release.
+The review asks GitHub once a day whether there is one, and says so in the
+status line.
 
 Ready builds are for Linux x86_64, Windows x86_64 and macOS on Apple Silicon;
 they are also on the [Releases](https://github.com/tereonn/Gloss/releases)

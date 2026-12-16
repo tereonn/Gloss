@@ -5,10 +5,11 @@ use crate::deps::stdio::Stdio;
 use crate::dialog::{self, DialogError};
 use crate::init::{self, InitError, Missing};
 use crate::parser::Command;
+use crate::release::{ReleaseError, Version};
 use crate::remove::{self, RemoveError};
 use crate::text::AgentCommand;
 use crate::tour::{self, TourError};
-use crate::{hook, review, text};
+use crate::{hook, review, text, update};
 
 /// Calls the handler of `command` with the implementations of `deps`, prints its result and
 /// returns the exit code.
@@ -44,12 +45,23 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
                 }
             }
         }
-        Command::Review => match review::run(&deps.fs, &deps.storage, &deps.clock) {
+        Command::Review => match review::run(&deps.fs, &deps.storage, &deps.clock, deps.programs) {
             Ok(()) => 0,
             Err(error) => {
                 let _ = deps
                     .stdio
                     .err(&format!("{}\n", text::review_failed(&error)));
+                1
+            }
+        },
+        Command::Update => match update::run(&deps.fs, &deps.programs, &deps.stdio) {
+            Ok(updated) => {
+                let message = text::updated(Version::current(), updated);
+                let _ = deps.stdio.out(&format!("{message}\n"));
+                0
+            }
+            Err(error) => {
+                let _ = deps.stdio.err(&format!("{}\n", update_refusal(&error)));
                 1
             }
         },
@@ -205,6 +217,17 @@ fn init_refusal(error: &InitError) -> String {
         ),
         InitError::Declined => text::declined(),
         InitError::Io(error) => text::init_failed(error),
+    }
+}
+
+/// Returns the message for the person of why update left gloss as it was.
+fn update_refusal(error: &ReleaseError) -> String {
+    match error {
+        ReleaseError::NoBuilds => text::update_no_builds(),
+        ReleaseError::NotBuilt(version) => text::update_not_built(*version),
+        ReleaseError::Damaged => text::update_damaged(),
+        ReleaseError::DoesNotStart(error) => text::update_does_not_start(error),
+        ReleaseError::Io(error) => text::update_failed(error),
     }
 }
 

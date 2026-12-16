@@ -1141,7 +1141,8 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
 
 /// Draws the status line in `area`: the question whether to leave while it stands, otherwise
 /// how much the history holds, as "1 234 files · 12 ignored · db 64 KB", empty before the
-/// first look at the database, and on the right the key of the help while it is not shown.
+/// first look at the database, then the later version of gloss when one is out, and on the
+/// right the key of the help while it is not shown.
 fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen) {
     if let Some(key) = screen.quitting() {
         let key = match key {
@@ -1176,6 +1177,9 @@ fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen) {
             )
             .dim(),
         );
+    }
+    if let Some(later) = screen.later() {
+        spans.push(format!(" · {later} available · gloss update").fg(ACCENT));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);

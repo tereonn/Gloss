@@ -9,11 +9,13 @@ mod follow;
 mod hook;
 mod init;
 mod log;
+mod news;
 mod parser;
 mod path;
 mod project;
 mod reconcile;
 mod record;
+mod release;
 mod remove;
 mod report_once;
 mod review;
@@ -22,12 +24,14 @@ mod syntax;
 mod target;
 mod text;
 mod tour;
+mod update;
 
 use std::process::ExitCode;
 
 use crate::deps::Deps;
 use crate::deps::clock::SystemClock;
 use crate::deps::fs::OsFs;
+use crate::deps::programs::OsPrograms;
 use crate::deps::scope::GitScope;
 use crate::deps::stdio::{OsStdio, Stdio};
 use crate::deps::storage::SqliteStorage;
@@ -42,6 +46,7 @@ fn main() -> ExitCode {
         clock: SystemClock,
         terminal: StdTerminal,
         stdio: OsStdio,
+        programs: OsPrograms,
     };
 
     let code = match parser::parse(&args) {

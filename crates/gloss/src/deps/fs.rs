@@ -16,6 +16,13 @@ pub trait Fs {
     /// Returns the home directory of the user.
     fn home_dir(&self) -> io::Result<PathBuf>;
 
+    /// Returns the file of the running program itself, not of a link to it.
+    fn current_program(&self) -> io::Result<PathBuf>;
+
+    /// Puts the file `new` in place of `program`, which may be running; both are in one file
+    /// system. After an error `program` is as it was.
+    fn replace_program(&self, new: &Path, program: &Path) -> io::Result<()>;
+
     /// Returns whether `path` is a directory; a missing path is not an error.
     fn is_dir(&self, path: &Path) -> io::Result<bool>;
 
@@ -66,6 +73,36 @@ impl Fs for OsFs {
 
     fn home_dir(&self) -> io::Result<PathBuf> {
         env::home_dir().ok_or_else(|| io::Error::other("the home directory is not known"))
+    }
+
+    #[cfg(unix)]
+    fn current_program(&self) -> io::Result<PathBuf> {
+        fs::canonicalize(env::current_exe()?)
+    }
+
+    // The full path would come in the `\\?\` form, which is not for the eyes of a person; the
+    // system names the file itself here anyway.
+    #[cfg(windows)]
+    fn current_program(&self) -> io::Result<PathBuf> {
+        env::current_exe()
+    }
+
+    // A running program keeps the file it was started from.
+    #[cfg(unix)]
+    fn replace_program(&self, new: &Path, program: &Path) -> io::Result<()> {
+        fs::rename(new, program)
+    }
+
+    // The file of a running program can be neither replaced nor removed, but it can be renamed:
+    // the old one stays as `.old.exe` until the next replacement.
+    #[cfg(windows)]
+    fn replace_program(&self, new: &Path, program: &Path) -> io::Result<()> {
+        let old = program.with_extension("old.exe");
+        fs::rename(program, &old)?;
+
+        fs::rename(new, program).inspect_err(|_| {
+            let _ = fs::rename(&old, program);
+        })
     }
 
     fn is_dir(&self, path: &Path) -> io::Result<bool> {

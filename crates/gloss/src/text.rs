@@ -17,6 +17,7 @@ use crate::deps::storage::{
 };
 use crate::follow::Followed;
 use crate::path::RelPath;
+use crate::release::Version;
 use crate::tour::{Refused, Why};
 
 /// Is a command of the agent, as its messages name it.
@@ -643,6 +644,51 @@ pub fn remove_declined() -> String {
 /// Returns the failure of remove with `error`.
 pub fn remove_failed(error: &io::Error) -> String {
     format!("gloss remove: {error}")
+}
+
+/// Returns the note that update found the release `version` and fetches it.
+pub fn update_started(version: Version) -> String {
+    format!("Downloading gloss {version}...\n")
+}
+
+/// Returns what update did to the gloss of version `from`: `to` is the version in its place now,
+/// `None` when there is no later one.
+pub fn updated(from: Version, to: Option<Version>) -> String {
+    match to {
+        Some(to) => format!("gloss is updated from {from} to {to}."),
+        None => format!("gloss {from} is the latest version."),
+    }
+}
+
+/// Returns the refusal of update on a system releases have no build for.
+pub fn update_no_builds() -> String {
+    "gloss update: there are no ready builds for this system; build it with Rust instead:\n  \
+     cargo install --locked --git https://github.com/tereonn/Gloss gloss"
+        .to_owned()
+}
+
+/// Returns the refusal of update while the release `version` has no build for this system.
+pub fn update_not_built(version: Version) -> String {
+    format!("gloss update: {version} is out, but has no build for this system yet; try again later")
+}
+
+/// Returns the refusal of update to use an archive with another SHA-256 than published.
+pub fn update_damaged() -> String {
+    "gloss update: the download is damaged: its SHA-256 does not match; nothing was changed"
+        .to_owned()
+}
+
+/// Returns the refusal of update to use a program that fails to start with `error`.
+pub fn update_does_not_start(error: &io::Error) -> String {
+    format!(
+        "gloss update: the new version does not start on this system; nothing was changed\n  \
+         {error}"
+    )
+}
+
+/// Returns the failure of update with `error`.
+pub fn update_failed(error: &io::Error) -> String {
+    format!("gloss update: {error}")
 }
 
 /// Returns the report that `tour` with `stops` stops was written; `in_turn` when it is of the

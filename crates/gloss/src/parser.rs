@@ -14,6 +14,8 @@ pub enum Command {
     /// Is disconnecting gloss from the project: `--yes` and `--forced` as given; `forced`
     /// includes `yes`.
     Remove { yes: bool, forced: bool },
+    /// Is replacing gloss itself with the latest release.
+    Update,
     /// Is an event of the agent, sent by its hook.
     Hook,
     /// Is showing the dialog numbered `dialog`, as given.
@@ -63,6 +65,7 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
             yes: args.yes || args.forced,
             forced: args.forced,
         },
+        Some(Subcommand::Update) => Command::Update,
         Some(Subcommand::Hook) => Command::Hook,
         Some(Subcommand::Dialog(DialogCommand::Show(args))) => Command::Show { dialog: args.id },
         Some(Subcommand::Dialog(DialogCommand::Take(args))) => Command::Take { dialog: args.id },
@@ -99,6 +102,8 @@ enum Subcommand {
     /// Disconnect gloss: remove its hooks and its directory with the whole history.
     /// Run in the project root.
     Remove(RemoveArgs),
+    /// Update gloss itself to the latest release.
+    Update,
     /// Receive an event of the agent; called by the agent's hooks.
     #[command(name = agent::HOOK_SUBCOMMAND, hide = true)]
     Hook,

@@ -9,6 +9,7 @@ pub mod sessions;
 pub mod tours;
 
 use std::io;
+use std::marker;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,11 +20,13 @@ use self::sessions::Ask;
 use crate::carry::{self, Carried, Later};
 use crate::deps::clock::Clock;
 use crate::deps::fs::Fs;
+use crate::deps::programs::Programs;
 use crate::deps::storage::{
     Author, Dialog, DialogId, DialogState, IterationId, Span, Storage, Versions,
 };
 use crate::deps::tui::Tui;
 use crate::diff::{self, ShownLine};
+use crate::news::News;
 use crate::path::RelPath;
 use crate::project::Project;
 use crate::record::Status;
@@ -43,7 +46,12 @@ const REFRESH: Duration = Duration::from_millis(500);
 /// # Errors
 ///
 /// Returns an error when gloss is not connected, or the error of the database or the terminal.
-pub fn run(fs: &impl Fs, storage: &impl Storage, clock: &impl Clock) -> io::Result<()> {
+pub fn run(
+    fs: &impl Fs,
+    storage: &impl Storage,
+    clock: &impl Clock,
+    programs: impl Programs + marker::Send + 'static,
+) -> io::Result<()> {
     let cwd = fs.current_dir()?;
     let project =
         Project::find(fs, &cwd)?.ok_or_else(|| io::Error::other(text::not_connected()))?;
@@ -55,8 +63,10 @@ pub fn run(fs: &impl Fs, storage: &impl Storage, clock: &impl Clock) -> io::Resu
     load_files(storage, &database, &mut screen)?;
     refresh(storage, &database, &mut last_closed, &mut screen)?;
 
+    let mut news = News::ask(fs, clock, programs);
     let mut tui = Tui::open()?;
     loop {
+        screen.set_later(news.later(fs, clock));
         tui.draw(&screen)?;
 
         let Some(key) = tui.next_key(REFRESH)? else {
