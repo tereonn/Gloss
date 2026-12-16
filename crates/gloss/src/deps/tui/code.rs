@@ -22,6 +22,10 @@ use crate::syntax::{Kind, Piece};
 /// `  ▸ `: where the numbers of the lines are, left of the code.
 const NOTE_INDENT: usize = 8;
 
+/// Is how many cells are left empty between the lines of the file and the frame on their right,
+/// as many as the pointer takes on their left.
+const RIGHT_MARGIN: usize = 2;
+
 /// Is how many rows the lines of the file keep in sight above and below the cursor, as
 /// `scrolloff` does in vim; fewer when the column is too low for them.
 const SCROLL_MARGIN: usize = 3;
@@ -92,7 +96,7 @@ pub fn draw_lines(
     let width = usize::from(area.width.saturating_sub(2));
     let height = usize::from(area.height.saturating_sub(2)).max(1);
 
-    let (rows, cursor) = rows(screen, width, tints);
+    let (rows, cursor) = rows(screen, width.saturating_sub(RIGHT_MARGIN), tints);
     scroll.follow(screen, &cursor, rows.len(), height);
 
     let title = title(screen, width);

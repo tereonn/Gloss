@@ -1,6 +1,6 @@
 [package]
 name = "gloss"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Code review for AI coding agents, in the terminal"
 license = "MIT"
@@ -17,7 +17,12 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 similar = { version = "3", features = ["inline", "unicode"] }
 serde_json ={ version = "1.0", features = ["preserve_order"] }
 # `regex-fancy`: a regex engine in Rust instead of the C Oniguruma.
-syntect ={ version = "5.3", default-features = false, features = ["regex-fancy"] }
+syntect ={ version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 terminal-colorsaurus = "1"
+
+# `build.rs` puts the grammars together.
+[build-dependencies]
+# `yaml-load`: to read those of `grammars/`.
+syntect = { version = "5.3", default-features = false, features = ["regex-fancy", "yaml-load"] }
 # The grammars of `bat` for syntect: its own ones are old and lack TypeScript, TOML and others.
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }

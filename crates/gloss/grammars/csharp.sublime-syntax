@@ -1,0 +1,28 @@
+%YAML 1.2
+---
+# C# of `bat` with raw strings ("""), which it does not know: it reads what is in one as code, and
+# a `/*` there makes a comment of the rest of the file.
+name: C# with raw strings
+scope: source.gloss.cs
+file_extensions: [cs, csx]
+
+contexts:
+  main:
+    - match: ''
+      push: scope:source.cs
+      with_prototype:
+        - include: raw-string
+
+  # A raw string of several lines: nothing follows the quotes it opens with. One on a single line
+  # comes out right as it is.
+  raw-string:
+    - match: '(?:(?<=[=(,:?\[{>+])|(?<=return)|^)\s*(\$*("{3,}))\s*$\n?'
+      captures:
+        1: string.quoted.raw.cs
+      push:
+        - meta_include_prototype: false
+        - match: '^\s*\2(?!")'
+          scope: string.quoted.raw.cs
+          pop: true
+        - match: '.+\n?'
+          scope: string.quoted.raw.cs

@@ -3,6 +3,15 @@
 <!-- The section of a version is the text of its GitHub release: the heading is the version
 alone, and a paragraph or a list item takes one line, since GitHub breaks lines there. -->
 
+## 0.3.1
+
+### Fixed
+
+- Razor files are coloured, `.razor` and `.cshtml`.
+- C# files keep their colours after a raw string (`"""`): what is in it is no longer read as code.
+- In a tour the next stop is in sight under the selected one, so that you see whether there is more to go.
+- The code keeps a little space from the frame on its right.
+
 ## 0.3.0
 
 The history of 0.2.0 is read as it is: there is nothing to do before you update from it.

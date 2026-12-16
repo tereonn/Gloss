@@ -729,8 +729,8 @@ fn draw_tours(frame: &mut Frame, area: Rect, screen: &Screen, walk: &Walk) {
 
     let block = column("Tour", focused).title_bottom("Esc tours · d delete · T back");
     // The question heads the tour; the stops are the rows under it.
-    let mut items = vec![ListItem::new(tour_head(screen, tour, width))];
-    let selected = tours.stop_index(walk).map(|index| index + 1);
+    let mut rows = vec![tour_head(screen, tour, width)];
+    let selected = tours.stop_index(walk).map_or(0, |index| index + 1);
     for (index, stop) in tour.stops.iter().enumerate() {
         let lead = if tour.list {
             "  ·".to_owned()
@@ -753,11 +753,47 @@ fn draw_tours(frame: &mut Frame, area: Rect, screen: &Screen, walk: &Walk) {
                     .map(|line| Line::from(format!("{:indent$}{line}", "").dim())),
             );
         }
-        items.push(ListItem::new(lines));
+        rows.push(lines);
     }
+    let height = usize::from(block.inner(area).height);
+    let (rows, selected) = with_next(rows, selected, height);
+    let items = rows.into_iter().map(ListItem::new);
     let list = list(items, block, highlight(focused));
-    let mut state = ListState::default().with_selected(selected);
+    let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, area, &mut state);
+}
+
+/// Returns the rows of `rows` to show in `height` lines, and where the `selected` one is among
+/// them: it and the start of the one after it, so that the reviewer sees there is more to go,
+/// then as many as fit before it, and after it in what is left. The last row is cut to the lines
+/// left for it: ratatui draws a row whole or not at all, and an empty place would look as the
+/// end of the list.
+fn with_next(
+    mut rows: Vec<Vec<Line<'_>>>,
+    selected: usize,
+    height: usize,
+) -> (Vec<Vec<Line<'_>>>, usize) {
+    // The place of the next stop and the first line of its note.
+    let next = rows.get(selected + 1).map_or(0, |row| row.len().min(2));
+    let mut taken = rows[selected].len() + next;
+    let before = rows[..selected]
+        .iter()
+        .rev()
+        .take_while(|row| {
+            taken += row.len();
+            taken <= height
+        })
+        .count();
+    rows.drain(..selected - before);
+
+    let mut left = height;
+    for row in &mut rows {
+        row.truncate(left);
+        left -= row.len();
+    }
+    rows.retain(|row| !row.is_empty());
+
+    (rows, before)
 }
 
 /// Returns the head of `tour` in a column `width` wide: `new` while the reviewer has not opened

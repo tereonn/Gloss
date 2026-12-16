@@ -1,0 +1,98 @@
+%YAML 1.2
+---
+# Razor, which `bat` has no grammar of: HTML with C# after `@`.
+name: Razor
+scope: text.html.gloss.razor
+file_extensions: [razor, cshtml]
+
+contexts:
+  main:
+    - match: ''
+      push: scope:text.html.basic
+      with_prototype:
+        - include: razor
+
+  razor:
+    - match: '@\*'
+      scope: comment.block.razor
+      push:
+        - meta_include_prototype: false
+        - meta_content_scope: comment.block.razor
+        - match: '\*@'
+          scope: comment.block.razor
+          pop: true
+    - match: '@@'
+    # The members of the component, with the brace on this line or on the next one.
+    - match: '@(?:code|functions)\b'
+      scope: keyword.control.razor
+      push:
+        - meta_include_prototype: false
+        - match: '(?=\{)'
+          set: scope:source.cs#data_type_body
+          with_prototype:
+            - include: scope:source.gloss.cs#raw-string
+        - match: '(?=\S)'
+          pop: true
+    - match: '@(?=\{)'
+      scope: keyword.control.razor
+      push: scope:source.cs#method_body
+      with_prototype:
+        - match: '^\s*(?=</?[A-Za-z])'
+          push: markup
+        - include: scope:source.gloss.cs#raw-string
+    # A directive takes its line.
+    - match: '^\s*(@(?:addTagHelper|attribute|implements|inherits|inject|layout|model|namespace|page|preservewhitespace|removeTagHelper|rendermode|tagHelperPrefix|typeparam|using(?!\s*\()))\b'
+      captures:
+        1: keyword.control.razor
+      push:
+        - meta_include_prototype: false
+        - match: '$\n?'
+          pop: true
+        - match: '"[^"]*"'
+          scope: string.quoted.double.razor
+        - match: '\b(?:bool|class|int|new|static|string|struct|typeof|where)\b'
+          scope: keyword.other.razor
+        - match: '\b[A-Z]\w*'
+          scope: support.type.razor
+    - match: '(?<!\w)@(?:await|do|foreach|for|if|lock|switch|try|using|while)\b'
+      scope: keyword.control.razor
+      push: condition
+    # What stands in a block of one of those, between the lines of HTML.
+    - match: '^\s*(?:\}\s*)?((?:else\s+if|else|catch|finally|while|if|foreach|for|switch|case|default|break|continue|return|var|await)\b(?=\s*[({:;]|\s*$|\s+[^<]*[;:{]\s*$))'
+      captures:
+        1: keyword.control.razor
+      push: condition
+    - match: '(?<!\w)@(?=\()'
+      scope: keyword.control.razor
+      push: condition
+    - match: '(?<!\w)@(?=\w)'
+      scope: keyword.control.razor
+
+  # A line of HTML in a block of code.
+  markup:
+    - match: '$\n?'
+      pop: true
+    - include: razor
+    - include: scope:text.html.basic
+
+  # What is in the parentheses that follow, if any.
+  condition:
+    - meta_include_prototype: false
+    - match: '\('
+      set: parentheses
+    - match: '[ \t]+(?=\()'
+    - match: ''
+      pop: true
+
+  parentheses:
+    - meta_include_prototype: false
+    - match: '\)'
+      pop: true
+    - match: '\('
+      push: parentheses
+    - match: '[,{}>\]]'
+    - match: '"(?:[^"\\]|\\.)*"'
+      scope: string.quoted.double.razor
+    - match: '\b(?:var|is|as|in|new|not|and|or|await)\b'
+      scope: keyword.other.razor
+    - include: scope:source.cs#line_of_code_in_no_semicolon

@@ -1,12 +1,13 @@
 //! Splits the text of a file into pieces by the kind of code: keywords, types, strings,
 //! constants, comments.
 //!
-//! Hides how: syntect and the grammars of `bat` it reads, how the language of a file is found,
-//! and how the scopes of the grammars come down to a few kinds.
+//! Hides how: syntect and the grammars it reads, those of `bat` and gloss's own, how the language
+//! of a file is found, and how the scopes of the grammars come down to a few kinds.
 
 use std::sync::OnceLock;
 use std::vec;
 
+use syntect::dumps;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 
 use crate::path::RelPath;
@@ -137,10 +138,13 @@ fn piece(len: usize, stack: &ScopeStack) -> Piece {
     Piece { kind, len }
 }
 
-/// Returns the grammars built in, read once.
+/// Returns the grammars built in, read once; `build.rs` puts them together.
 fn syntaxes() -> &'static SyntaxSet {
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
+    SYNTAXES.get_or_init(|| {
+        dumps::from_uncompressed_data(include_bytes!(concat!(env!("OUT_DIR"), "/grammars.bin")))
+            .expect("the grammars are written by the build of gloss")
+    })
 }
 
 /// Returns [`KINDS`] with the scopes parsed, once.
