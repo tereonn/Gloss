@@ -3,6 +3,25 @@
 <!-- The section of a version is the text of its GitHub release: the heading is the version
 alone, and a paragraph or a list item takes one line, since GitHub breaks lines there. -->
 
+## 0.3.0
+
+The history of 0.2.0 is read as it is: there is nothing to do before you update from it.
+
+### New
+
+- The list of changed files shows the name of a file first and its directory after it, so that long paths no longer hide the names. Under each file it tells how many lines are added and removed.
+- The view of the whole file shows the removed lines too: it is the same diff, with everything around it.
+- `gloss init` shows how far it is while it goes through the files of a large project.
+- More languages are coloured, TypeScript and TOML among them, and Rust is coloured right: `fn` stands out as the other keywords do.
+
+### Fixed
+
+- `t` on a dialog carried over to a later iteration puts the cursor on the lines the dialog was started on.
+- `t` on a dialog started on a range of iterations no longer says "no file changed" when there is a change to show.
+- The question "Stop the agent?" goes away once the agent is done.
+- An answer of the agent no longer gets into an iteration that was closed at the same moment.
+- A tour no longer refuses the right lines of a file that has lone carriage returns in it.
+
 ## 0.2.0
 
 **Before you update:** once 0.2.0 has opened the history of a project, an older gloss can no longer open it.
