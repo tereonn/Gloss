@@ -86,6 +86,39 @@ cargo install --locked --git https://github.com/tereonn/Gloss gloss
 To disconnect gloss and delete its history, run `gloss remove` in the
 project root.
 
+### Sending dialogs from the review
+
+The agent sees the dialogs that wait for it whenever you write to it. Or press
+`a` in the review: gloss starts the agent itself, in a conversation of its own,
+and the agent answers them all. `a` again stops it, or opens its question when
+it asks for a permission.
+
+For that gloss needs an adapter: a program that lets it talk to your agent over
+the [Agent Client Protocol](https://agentclientprotocol.com). Neither Claude Code
+nor Codex speaks the protocol itself; the adapters come from the project behind
+it, governed by Zed and JetBrains. Install the one for your agent once, with
+[Node.js](https://nodejs.org) 22 or later.
+
+[Claude Code](https://github.com/agentclientprotocol/claude-agent-acp):
+
+```bash
+npm install -g @agentclientprotocol/claude-agent-acp
+```
+
+[Codex](https://github.com/agentclientprotocol/codex-acp):
+
+```bash
+npm install -g @agentclientprotocol/codex-acp
+```
+
+Without Node.js, the adapter for Claude Code is also a ready program, about
+200 MB: download the archive for your system from its
+[Releases](https://github.com/agentclientprotocol/claude-agent-acp/releases),
+keep both files of it in one directory, and add that directory to your `PATH`.
+
+The agent works with your login, settings and permissions, as it does in the
+terminal.
+
 ## Keys
 
 | Key | What it does |
@@ -97,6 +130,7 @@ project root.
 | `v` | select lines, or a range of iterations |
 | `Enter` | open the dialog, or start one on the selected lines |
 | `T` | tours instead of dialogs |
+| `a` | send the waiting dialogs to the agent |
 | `?` | every key |
 | `q q` | leave |
 

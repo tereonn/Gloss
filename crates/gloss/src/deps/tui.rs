@@ -18,6 +18,7 @@ use ratatui::widgets::{
 };
 use ratatui::{DefaultTerminal, Frame};
 
+use super::tints::{Tint, Tints};
 use crate::carry::Change;
 use crate::deps::storage::{
     self, About, Author, Dialog, DialogState, DiffOf, IterationId, Message,
@@ -26,16 +27,21 @@ use crate::diff::{self, ShownLine};
 use crate::path::RelPath;
 use crate::record::Status;
 use crate::review::edits::Edits;
-use crate::review::screen::{Entry, Focus, HELP, Key, Origin, Panel, Quit, Screen, View};
+use crate::review::screen::{
+    AgentQuestion, Entry, Focus, HELP, Key, Origin, Panel, Quit, Screen, View,
+};
+use crate::review::service::Doing;
 use crate::review::tours::Walk;
 use crate::syntax::{Kind, Piece};
 use crate::target::Target;
+use crate::text;
 
 /// Is the width of each side column, in cells.
 const SIDE_WIDTH: u16 = 32;
 
 // Every colour is one of the 16 the terminal's theme defines: the interface looks as the
-// reviewer set their terminal up, in a dark theme and in a light one.
+// reviewer set their terminal up, in a dark theme and in a light one. Only the background of
+// changed lines is not: no theme has one pale enough to read code on, so `tints` mixes it.
 
 /// Is the colour of what stands out: the focused column, the open window, open dialogs, the
 /// reviewer's name.
@@ -57,7 +63,6 @@ const SELECTION: Color = Color::Blue;
 /// `scrolloff` does in vim; fewer when the column is too low for them.
 const SCROLL_MARGIN: usize = 3;
 
-/// Is the terminal taken by the review.
 /// Is where the lines of the selected file are scrolled to.
 #[derive(Default)]
 struct LinesScroll {
@@ -71,11 +76,14 @@ struct LinesScroll {
     view: Option<(View, usize)>,
 }
 
+/// Is the terminal taken by the review.
 pub struct Tui {
     /// Is the terminal in the full-screen mode.
     terminal: DefaultTerminal,
     /// Is where the lines of the selected file are scrolled to.
     lines_scroll: LinesScroll,
+    /// Is the backgrounds of the changed lines; `None` when the terminal does not tell its own.
+    tints: Option<Tints>,
     /// Is whether the terminal was asked to tell keys apart that it sends alike by default,
     /// such as `Shift-Enter` and `Enter`; it is asked back when the `Tui` is dropped.
     enhanced_keys: bool,
@@ -89,6 +97,7 @@ impl Tui {
     ///
     /// Returns the error of the terminal.
     pub fn open() -> io::Result<Tui> {
+        let tints = Tints::of_terminal();
         let terminal = ratatui::try_init()?;
         let enhanced_keys = terminal::supports_keyboard_enhancement().unwrap_or(false);
         if enhanced_keys {
@@ -101,22 +110,26 @@ impl Tui {
         Ok(Tui {
             terminal,
             lines_scroll: LinesScroll::default(),
+            tints,
             enhanced_keys,
         })
     }
 
     /// Draws `screen`: iterations and files on the left, the diff in the middle, the messages
-    /// on the right.
+    /// on the right. Returns how many rows the open question of the agent can be scrolled by,
+    /// for [`Screen::limit_question_scroll`].
     ///
     /// # Errors
     ///
     /// Returns the error of the terminal.
-    pub fn draw(&mut self, screen: &Screen) -> io::Result<()> {
+    pub fn draw(&mut self, screen: &Screen) -> io::Result<usize> {
         let lines_scroll = &mut self.lines_scroll;
+        let tints = self.tints;
+        let mut question_scroll = 0;
         self.terminal
-            .draw(|frame| draw(frame, screen, lines_scroll))?;
+            .draw(|frame| question_scroll = draw(frame, screen, lines_scroll, tints))?;
 
-        Ok(())
+        Ok(question_scroll)
     }
 
     /// Waits up to `wait` for a key and returns it as pressed; `None` when none came. Keys the
@@ -170,27 +183,113 @@ impl Drop for Tui {
 }
 
 /// Draws `screen` on `frame`; `lines_scroll` is where the lines of the selected file are
-/// scrolled to, moved so that the cursor stays in sight.
-fn draw(frame: &mut Frame, screen: &Screen, lines_scroll: &mut LinesScroll) {
+/// scrolled to, moved so that the cursor stays in sight; `tints` is the backgrounds of changed
+/// lines. Returns what [`draw_permission`] does.
+fn draw(
+    frame: &mut Frame,
+    screen: &Screen,
+    lines_scroll: &mut LinesScroll,
+    tints: Option<Tints>,
+) -> usize {
+    /// Is how many rows a question or a notice takes at most.
+    const ROWS: usize = 6;
+    // A question or a notice is shown whole: it takes the rows it needs.
+    let width = usize::from(frame.area().width).saturating_sub(2);
+    let mut words = status_words(screen).map_or_else(Vec::new, |words| wrapped(&words, width));
+    words.truncate(ROWS);
+    let rows = u16::try_from(words.len().max(1)).unwrap_or(1);
     let [columns, status] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(frame.area());
     let [left, center, right] = Layout::horizontal([
         Constraint::Length(SIDE_WIDTH),
         Constraint::Min(20),
         Constraint::Length(SIDE_WIDTH),
     ])
     .areas(columns);
-    draw_status(frame, status, screen);
+    draw_status(frame, status, screen, words);
     let [iterations_area, files_area] =
         Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(left);
 
     draw_iterations(frame, iterations_area, screen);
     draw_files(frame, files_area, screen);
-    draw_lines(frame, center, screen, lines_scroll);
+    draw_lines(frame, center, screen, lines_scroll, tints);
     draw_dialogs(frame, right, screen);
-    draw_modal(frame, center, screen);
+    draw_modal(frame, center, screen, tints);
     draw_sessions(frame, center, screen);
     draw_help(frame, columns, screen);
+
+    draw_permission(frame, columns, screen)
+}
+
+/// Draws the open window of the agent's question over `area`: what it is about to do, as far as
+/// it is scrolled, then the answers, whole, with one selected. Rows out of sight below are
+/// counted, so that the reviewer knows they have not seen all of it. Returns how many rows the
+/// question can be scrolled by until its end is in sight. Nothing is drawn when the window is
+/// not open.
+fn draw_permission(frame: &mut Frame, area: Rect, screen: &Screen) -> usize {
+    let Some((permission, selected)) = screen.choosing() else {
+        return 0;
+    };
+    let area = area.inner(Margin::new(2, 1));
+    let block = Block::bordered()
+        .title("The agent asks")
+        .title_bottom("↑↓ choose · Enter answer · Ctrl-D Ctrl-U scroll · Esc later")
+        .border_style(Style::new().fg(ACCENT));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    // The end of an answer says what it allows for good: it is never cut.
+    let answers: Vec<Vec<String>> = permission
+        .choices
+        .iter()
+        .map(|choice| wrapped(&choice.name, usize::from(inner.width).saturating_sub(2)))
+        .collect();
+    let answer_rows = answers.iter().map(Vec::len).sum::<usize>();
+    let [what, rest, choices] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(u16::try_from(answer_rows).unwrap_or(u16::MAX)),
+    ])
+    .areas(inner);
+
+    let mut lines: Vec<Line> = permission
+        .title
+        .lines()
+        .map(|line| Line::from(diff::shown(line).bold()))
+        .collect();
+    if !permission.details.is_empty() {
+        lines.push(Line::raw(""));
+        lines.extend(
+            permission
+                .details
+                .iter()
+                .map(|line| Line::raw(diff::shown(line))),
+        );
+    }
+    let what_is_asked = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let hidden = what_is_asked
+        .line_count(what.width)
+        .saturating_sub(usize::from(what.height));
+    let scroll = screen.question_scroll().min(hidden);
+    let first = u16::try_from(scroll).unwrap_or(u16::MAX);
+    frame.render_widget(what_is_asked.scroll((first, 0)), what);
+    if hidden > scroll {
+        let more = format!("… {} more rows — Ctrl-D", hidden - scroll);
+        frame.render_widget(Paragraph::new(more.fg(ACCENT).bold()), rest);
+    }
+
+    let items = answers
+        .into_iter()
+        .map(|rows| ListItem::new(rows.into_iter().map(Line::from).collect::<Vec<_>>()));
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(
+        list(items, Block::new(), highlight(true)),
+        choices,
+        &mut state,
+    );
+
+    hidden
 }
 
 /// Draws the help on the keys over `area` when it is shown: the sections in two columns, each
@@ -313,10 +412,11 @@ fn draw_sessions(frame: &mut Frame, area: Rect, screen: &Screen) {
     );
 }
 
-/// Draws the open window of a dialog over the middle of `area`: the messages, each under the
-/// name of who wrote it, and the field with the message being written. Nothing is drawn when
-/// no window is open.
-fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen) {
+/// Draws the open window of a dialog over the middle of `area`: the lines the message is about,
+/// as the diff shows them, with the backgrounds of `tints`; the messages, each under the name
+/// of who wrote it; and the field with the message being written. Nothing is drawn when no
+/// window is open.
+fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tints>) {
     let Some(modal) = screen.modal() else {
         return;
     };
@@ -371,11 +471,26 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen) {
         .unwrap_or(u16::MAX)
         .saturating_add(2)
         .min(inner.height / 2);
-    let [feed_area, input_area] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(input_height)]).areas(inner);
+    let entries = screen.modal_feed();
+    // The code stands between the title and the messages: a third of the window, or all the
+    // messages leave of it when there are none.
+    let left = inner.height.saturating_sub(input_height);
+    let code_height = if entries.is_empty() {
+        left.saturating_sub(1)
+    } else {
+        left.min(inner.height / 3)
+    };
+    let code = modal_code(screen, inner.width, code_height, tints);
+    let [code_area, feed_area, input_area] = Layout::vertical([
+        Constraint::Length(u16::try_from(code.len()).unwrap_or(u16::MAX)),
+        Constraint::Min(1),
+        Constraint::Length(input_height),
+    ])
+    .areas(inner);
+    frame.render_widget(Paragraph::new(code), code_area);
 
     let mut feed: Vec<(Line, bool)> = Vec::new();
-    for entry in screen.modal_feed() {
+    for entry in entries {
         match entry {
             Entry::Message(message) => {
                 let author = match message.author {
@@ -442,6 +557,48 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen) {
     )
     .block(Block::bordered().title(input_title));
     frame.render_widget(input, input_area);
+}
+
+/// Returns the lines the message of the open window is about, in rows `width` wide, with a rule
+/// under them, `height` rows at most: what does not fit is counted. Empty when the lines are
+/// not among the shown ones.
+fn modal_code(
+    screen: &Screen,
+    width: u16,
+    height: u16,
+    tints: Option<Tints>,
+) -> Vec<Line<'static>> {
+    /// Is how many rows are too few to leave any of them empty.
+    const LOW: usize = 5;
+    let (width, height) = (usize::from(width), usize::from(height));
+    let Some(range) = screen.modal_lines().filter(|_| height > 1) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<Line> = range
+        .filter_map(|index| Some((index, screen.lines().get(index)?)))
+        .flat_map(|(index, line)| {
+            line_rows(line, screen.pieces(index), width, line_tint(line, tints))
+        })
+        .map(Line::from)
+        .collect();
+
+    // An empty row above the code and one under it, unless the window is too low for them.
+    let padding = usize::from(height > LOW);
+    // The rule takes a row, and so does the count.
+    let most = height - 1 - 2 * padding;
+    if rows.len() > most {
+        let shown = most.saturating_sub(1);
+        let more = format!("… {} more rows", rows.len() - shown);
+        rows.truncate(shown);
+        rows.push(Line::from(more.dim()));
+    }
+    for _ in 0..padding {
+        rows.insert(0, Line::raw(""));
+        rows.push(Line::raw(""));
+    }
+    rows.push(Line::from("─".repeat(width).dim()));
+
+    rows
 }
 
 /// Draws the messages of a dialog window in `area`, a line each of `feed` wrapped, scrolled so
@@ -783,15 +940,22 @@ fn number_label(screen: &Screen, iteration: IterationId) -> String {
 ///
 /// A diff line has the numbers of the line before and after the iteration, then `-` for a
 /// removed line and `+` for an added one; a line of the whole file has its number, and `+` when
-/// the iteration changed it. A line a dialog points to has a bar in front: bright for an open
-/// dialog, dim for a closed one, thick for the selected one. The selected lines have a
-/// background. Code too long for the column wraps under its start, with the bar in front.
+/// the iteration changed it. The changed lines have the background of `tints`. A line a dialog
+/// points to has a bar in front: bright for an open dialog, dim for a closed one, thick for the
+/// selected one. The selected lines have a background of their own. Code too long for the
+/// column wraps under its start, with the bar in front.
 ///
 /// Over a tour the note of the stop stands above its lines, in rows of its own between the
 /// lines of the file, under the code and on the bar of the stop; it is brought in sight with
 /// them. A stop selected anew is brought to the top, under the margin: its note, or its first
 /// line.
-fn draw_lines(frame: &mut Frame, area: Rect, screen: &Screen, scroll: &mut LinesScroll) {
+fn draw_lines(
+    frame: &mut Frame,
+    area: Rect,
+    screen: &Screen,
+    scroll: &mut LinesScroll,
+    tints: Option<Tints>,
+) {
     let view = match screen.view() {
         View::Diff => "diff",
         View::File => "file",
@@ -841,34 +1005,40 @@ fn draw_lines(frame: &mut Frame, area: Rect, screen: &Screen, scroll: &mut Lines
         .zip(marks)
         .enumerate()
         .map(|(index, (line, mark))| {
-            let (head, code) = shown_line(line, screen.pieces(index));
             let pointer = pointer_span(index == cursor, focused);
             let mark = mark_span(mark, within(&selected, index));
-            let gutter = pointer.width() + mark.width() + head.width();
-            let under_head = Span::raw(" ".repeat(head.width()));
-            let mut style = Style::new();
-            if within(&selection, index) {
-                style = style.bg(SELECTION);
-            }
+            let gutter = pointer.width() + mark.width();
+            let tint = if within(&selection, index) {
+                Some(Tint {
+                    line: SELECTION,
+                    words: SELECTION,
+                })
+            } else {
+                line_tint(line, tints)
+            };
             // The line under the cursor keeps its colours: a background would fight those of
             // the code.
-            if index == cursor && focused {
-                style = style.add_modifier(Modifier::BOLD);
-            }
+            let style = if index == cursor && focused {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
 
-            code_rows(&code, width.saturating_sub(gutter))
-                .into_iter()
+            let rows = line_rows(
+                line,
+                screen.pieces(index),
+                width.saturating_sub(gutter),
+                tint,
+            );
+            rows.into_iter()
                 .enumerate()
                 .map(|(row, code)| {
-                    let mut spans = if row == 0 {
-                        vec![pointer.clone(), mark.clone(), head.clone()]
+                    let pointer = if row == 0 {
+                        pointer.clone()
                     } else {
-                        vec![
-                            pointer_span(false, focused),
-                            mark.clone(),
-                            under_head.clone(),
-                        ]
+                        pointer_span(false, focused)
                     };
+                    let mut spans = vec![pointer, mark.clone()];
                     spans.extend(code);
                     Line::from(spans).patch_style(style)
                 })
@@ -997,44 +1167,120 @@ fn mark_span(mark: Option<DialogState>, selected: bool) -> Span<'static> {
     span.bg(Color::Reset)
 }
 
-/// Returns how `line` of the selected file is drawn: its head, the numbers and the sign, and
-/// its code in `pieces` by kind; the code is drawn without colours when there are none. A note
-/// and the head of a hunk have no head: they are all code.
+/// Returns the backgrounds of `line` among `tints`; `None` for a line that did not change.
+fn line_tint(line: &ShownLine, tints: Option<Tints>) -> Option<Tint> {
+    match line {
+        ShownLine::Removed { .. } => Some(tints?.removed),
+        ShownLine::Added { .. } | ShownLine::File { changed: true, .. } => Some(tints?.added),
+        _ => None,
+    }
+}
+
+/// Returns the rows of `line` of a file in `width` cells, its code in `pieces` by kind: its
+/// head, the numbers and the sign, then the code, which wraps under its start. With `tint` the
+/// rows have its backgrounds, to their end.
+fn line_rows(
+    line: &ShownLine,
+    pieces: &[Piece],
+    width: usize,
+    tint: Option<Tint>,
+) -> Vec<Vec<Span<'static>>> {
+    let (head, code) = shown_line(line, pieces, tint.map(|tint| tint.words));
+    let head_width = head.width();
+    let code_width = width.saturating_sub(head_width);
+
+    code_rows(&code, code_width)
+        .into_iter()
+        .enumerate()
+        .map(|(row, code)| {
+            let head = if row == 0 {
+                head.clone()
+            } else {
+                Span::raw(" ".repeat(head_width))
+            };
+            let mut spans = vec![head];
+            spans.extend(code);
+            if let Some(tint) = tint {
+                let used: usize = spans.iter().map(Span::width).sum();
+                spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+                for span in &mut spans {
+                    span.style.bg = span.style.bg.or(Some(tint.line));
+                }
+            }
+            spans
+        })
+        .collect()
+}
+
+/// Returns how `line` of a file is drawn: its head, the numbers and the sign, and its code in
+/// `pieces` by kind; the code is drawn without colours when there are none. The words that
+/// changed in it have the background `words`. A note and the head of a hunk have no head: they
+/// are all code.
 ///
-/// What the line is in the diff shows in the colour of its numbers and sign: the code keeps
+/// What the line is in the diff shows in the colour of its numbers and sign too: the code keeps
 /// the colours of its kinds.
-fn shown_line<'a>(line: &'a ShownLine, pieces: &[Piece]) -> (Span<'a>, Vec<Span<'a>>) {
-    let (head, text, colour) = match line {
-        ShownLine::Note(text) => return (Span::raw(""), vec![text.as_str().dim().italic()]),
-        ShownLine::Hunk(text) => return (Span::raw(""), vec![text.as_str().cyan()]),
-        ShownLine::Context { old, new, text } => (format!("{old:>4} {new:>4}   "), text, None),
+fn shown_line(
+    line: &ShownLine,
+    pieces: &[Piece],
+    words: Option<Color>,
+) -> (Span<'static>, Vec<Span<'static>>) {
+    let (head, text, changed, colour) = match line {
+        ShownLine::Note(text) => return (Span::raw(""), vec![text.clone().dim().italic()]),
+        ShownLine::Hunk(text) => return (Span::raw(""), vec![text.clone().cyan()]),
+        ShownLine::Context { old, new, text } => {
+            (format!("{old:>4} {new:>4}   "), text, &[][..], None)
+        }
         ShownLine::File { new, text, changed } => {
             let colour = changed.then_some(Color::Green);
             let sign = if *changed { '+' } else { ' ' };
-            (format!("{new:>4} {sign} "), text, colour)
+            (format!("{new:>4} {sign} "), text, &[][..], colour)
         }
-        ShownLine::Removed { old, text } => (format!("{old:>4}      - "), text, Some(Color::Red)),
-        ShownLine::Added { new, text } => (format!("     {new:>4} + "), text, Some(Color::Green)),
+        ShownLine::Removed { old, text, words } => (
+            format!("{old:>4}      - "),
+            text,
+            words.as_slice(),
+            Some(Color::Red),
+        ),
+        ShownLine::Added { new, text, words } => (
+            format!("     {new:>4} + "),
+            text,
+            words.as_slice(),
+            Some(Color::Green),
+        ),
     };
 
     let head = match colour {
         Some(colour) => head.fg(colour),
         None => Span::raw(head),
     };
-    let code = if pieces.is_empty() {
-        vec![Span::raw(diff::shown(text))]
-    } else {
-        pieces
-            .iter()
-            .map(|piece| {
-                let text = diff::shown(&piece.text);
-                match piece.kind {
-                    None => Span::raw(text),
-                    Some(kind) => Span::styled(text, kind_style(kind)),
-                }
-            })
-            .collect()
+    // What the pieces do not cover is drawn too, without a colour.
+    let rest = Piece {
+        kind: None,
+        len: text.len(),
     };
+    let mut code = Vec::new();
+    let mut start = 0;
+    for piece in pieces.iter().chain([&rest]) {
+        // The last piece takes the line break too, which `text` is without.
+        let end = (start + piece.len).min(text.len());
+        // A piece is cut where a changed word starts or ends in it.
+        let mut cuts: Vec<usize> = changed
+            .iter()
+            .flat_map(|word| [word.start, word.end])
+            .filter(|cut| (start + 1..end).contains(cut))
+            .collect();
+        cuts.insert(0, start);
+        cuts.push(end);
+        for cut in cuts.windows(2) {
+            let part = text.get(cut[0]..cut[1]).unwrap_or_default();
+            let mut style = piece.kind.map_or_else(Style::new, kind_style);
+            if changed.iter().any(|word| word.contains(&cut[0])) {
+                style.bg = words;
+            }
+            code.push(Span::styled(diff::shown(part), style));
+        }
+        start = end;
+    }
 
     (head, code)
 }
@@ -1139,29 +1385,74 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-/// Draws the status line in `area`: the question whether to leave while it stands, otherwise
-/// how much the history holds, as "1 234 files · 12 ignored · db 64 KB", empty before the
-/// first look at the database, then the later version of gloss when one is out, and on the
-/// right the key of the help while it is not shown.
-fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen) {
+/// Returns what takes the place of the status line: the question whether to leave, to delete a
+/// tour, or about the agent, while it stands; otherwise the notice the reviewer has not put
+/// away.
+fn status_words(screen: &Screen) -> Option<String> {
     if let Some(key) = screen.quitting() {
         let key = match key {
             Quit::Q => "q",
             Quit::Escape => "Esc",
         };
-        let text = format!(" Leave the review? {key} again to leave, any other key to stay");
-        frame.render_widget(Paragraph::new(text.fg(ACCENT)), area);
-        return;
+        let agent = if screen.service() == Doing::Nothing {
+            ""
+        } else {
+            " The agent at work is stopped then."
+        };
+        return Some(format!(
+            "Leave the review?{agent} {key} again to leave, any other key to stay"
+        ));
     }
     if let Some(tour) = screen.tours().deleting() {
-        let text = format!(
-            " Delete the tour \"{}\"? y to delete, any other key to keep",
+        return Some(format!(
+            "Delete the tour \"{}\"? y to delete, any other key to keep",
             tour.question
-        );
-        frame.render_widget(Paragraph::new(text.fg(ACCENT)), area);
+        ));
+    }
+    match screen.agent_question() {
+        Some(AgentQuestion::Stop) if screen.service() == Doing::Stopping => {
+            return Some(
+                "The agent is stopping. End it without waiting? y to end, any other key to wait"
+                    .to_owned(),
+            );
+        }
+        Some(AgentQuestion::Stop) => {
+            return Some("Stop the agent? y to stop, any other key to let it work".to_owned());
+        }
+        Some(AgentQuestion::Abandon) => {
+            return Some(
+                "An agent has not ended its turn. If it was interrupted, y closes its iteration \
+                 and sends the dialogs; if it is at work, any other key and wait"
+                    .to_owned(),
+            );
+        }
+        None => {}
+    }
+
+    screen.notice().map(|notice| format!("{notice} · Esc"))
+}
+
+/// Draws the status line in `area`: `words`, a question or a notice by rows, when there are
+/// any. Otherwise that the agent asks something or that dialogs wait for it, the new tours, how
+/// much the history holds, as "1 234 files · 12 ignored · db 64 KB", empty before the first
+/// look at the database, then the later version of gloss when one is out, and on the right the
+/// key of the help while it is not shown.
+fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen, words: Vec<String>) {
+    if !words.is_empty() {
+        let rows: Vec<Line> = words
+            .into_iter()
+            .map(|row| Line::from(format!(" {row}").fg(ACCENT)))
+            .collect();
+        frame.render_widget(Paragraph::new(rows), area);
         return;
     }
     let mut spans = Vec::new();
+    if screen.permission().is_some() {
+        spans.push(" The agent asks whether it may do something — a ·".fg(ACCENT));
+    } else if screen.service() == Doing::Nothing && !screen.waiting().is_empty() {
+        let wait = text::dialogs_wait(screen.waiting().len());
+        spans.push(format!(" {wait} — a sends to the agent ·").fg(ACCENT));
+    }
     let new = screen.tours().unopened();
     if new > 0 {
         let tours = if new == 1 { "tour" } else { "tours" };
@@ -1219,20 +1510,22 @@ fn bytes(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-/// Returns the row of the agent's state: working, or on the dialog it took, with a spinner that
-/// steps with each look at the database; `None` when the agent is not in its turn. The words
-/// say no more than the records do. It is laid out as the row of the iteration it becomes: the
-/// spinner in place of the number, the words where the files are.
+/// Returns the row of the agent's state: working, or on the dialog it took, and of the agent
+/// gloss started, that it starts, asks something or stops, with a spinner that steps with each
+/// look at the database; `None` when no agent is in its turn. The words say no more than is
+/// known. It is laid out as the row of the iteration it becomes: the spinner in place of the
+/// number, the words where the files are.
 fn agent_row(screen: &Screen) -> Option<ListItem<'static>> {
     const FRAMES: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
-    if !screen.working() {
-        return None;
-    }
-    let spinner = FRAMES[screen.looks() % FRAMES.len()];
-    let words = match screen.taken() {
-        Some(dialog) => format!("agent on dialog {dialog}"),
-        None => "agent working".to_owned(),
+    let words = match (screen.service(), screen.taken()) {
+        (Doing::Stopping, _) => "agent stopping".to_owned(),
+        (Doing::Working, _) if screen.permission().is_some() => "agent asks — a".to_owned(),
+        (Doing::Working, _) if !screen.working() => "agent starting".to_owned(),
+        (Doing::Nothing, _) if !screen.working() => return None,
+        (_, Some(dialog)) => format!("agent on dialog {dialog}"),
+        (_, None) => "agent working".to_owned(),
     };
+    let spinner = FRAMES[screen.looks() % FRAMES.len()];
 
     Some(ListItem::new(format!("{spinner:<4}   {words}").fg(ACCENT)))
 }

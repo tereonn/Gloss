@@ -1,5 +1,6 @@
 //! Keeps a reviewer's comments on an agent's work outside the sources.
 
+mod acp;
 mod agent;
 mod carry;
 mod deps;
@@ -24,6 +25,7 @@ mod syntax;
 mod target;
 mod text;
 mod tour;
+mod turn;
 mod update;
 
 use std::process::ExitCode;

@@ -1,41 +1,54 @@
 //! `gloss review`: the reviewer's interface in the terminal.
 
+mod colours;
 pub mod compose;
 pub mod edits;
 mod layout;
 mod list;
 pub mod screen;
+pub mod service;
 pub mod sessions;
 pub mod tours;
 
 use std::io;
 use std::marker;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use self::colours::Colours;
 use self::compose::Send;
 use self::edits::EditRow;
 use self::screen::{IterationSummary, Outcome, Panel, Screen, View};
+use self::service::{Ended, Service};
 use self::sessions::Ask;
+use crate::acp::StartError;
 use crate::carry::{self, Carried, Later};
 use crate::deps::clock::Clock;
 use crate::deps::fs::Fs;
 use crate::deps::programs::Programs;
+use crate::deps::scope::Scope;
 use crate::deps::storage::{
     Author, Dialog, DialogId, DialogState, IterationId, Span, Storage, Versions,
 };
 use crate::deps::tui::Tui;
-use crate::diff::{self, ShownLine};
+use crate::diff;
 use crate::news::News;
-use crate::path::RelPath;
 use crate::project::Project;
 use crate::record::Status;
-use crate::syntax::{self, Piece};
 use crate::target::{LineRef, Side, Target};
 use crate::text;
+use crate::turn;
 
 /// Is how long the screen waits for a key before it checks the database for new iterations.
 const REFRESH: Duration = Duration::from_millis(500);
+
+/// Is how long the screen waits for a key while colours of the shown code are still to come.
+const COLOURS: Duration = Duration::from_millis(30);
+
+/// Is how many times closing the iteration of a stopped agent may fail before the reviewer is
+/// told: what the agent ran may still be creating and deleting files, and a file that
+/// disappears while it is recorded is an error.
+const CLOSE_TRIES: usize = 5;
 
 /// Opens the review screen of the project gloss is connected to in the current directory or
 /// above it, and runs it until the reviewer leaves.
@@ -43,44 +56,161 @@ const REFRESH: Duration = Duration::from_millis(500);
 /// The iterations are those of the active session; its mark, numbered 0, is not shown: it is
 /// the left side of the first diff.
 ///
+/// The agent gloss started ends with the review; one in its turn is stopped, and its iteration
+/// is closed with what it changed.
+///
 /// # Errors
 ///
 /// Returns an error when gloss is not connected, or the error of the database or the terminal.
 pub fn run(
     fs: &impl Fs,
-    storage: &impl Storage,
+    storage: &(impl Storage + Copy + marker::Send + 'static),
+    scope: &impl Scope,
     clock: &impl Clock,
-    programs: impl Programs + marker::Send + 'static,
+    programs: impl Programs + Copy + marker::Send + 'static,
 ) -> io::Result<()> {
     let cwd = fs.current_dir()?;
     let project =
         Project::find(fs, &cwd)?.ok_or_else(|| io::Error::other(text::not_connected()))?;
-    let database = project.database();
 
+    let news = News::ask(fs, clock, programs);
+    let mut service = Service::new(programs);
+    let reviewed = review(fs, storage, scope, clock, &project, news, &mut service);
+    // The terminal is the person's again here, also after an error.
+    let left = service.leave(storage, &project.database());
+    if let Some(opened_ns) = service.unclosed() {
+        let mut closed = Ok(());
+        for _ in 0..CLOSE_TRIES {
+            closed = turn::abandon(fs, storage, scope, clock, &project, Some(opened_ns));
+            if closed.is_ok() {
+                break;
+            }
+        }
+        closed?;
+    }
+
+    reviewed.and(left)
+}
+
+/// Runs the review screen of `project` until the reviewer leaves, with the agent `service` to
+/// send the dialogs to.
+///
+/// # Errors
+///
+/// Returns the error of the database or the terminal.
+fn review<P: Programs>(
+    fs: &impl Fs,
+    storage: &(impl Storage + Copy + marker::Send + 'static),
+    scope: &impl Scope,
+    clock: &impl Clock,
+    project: &Project,
+    mut news: News,
+    service: &mut Service<P>,
+) -> io::Result<()> {
+    let database = project.database();
     let mut last_closed = storage.last_closed_iteration(&database)?;
+    let mut colours = Colours::new(*storage, &database);
     let mut screen = Screen::new();
     load_iterations(storage, &database, &mut screen)?;
-    load_files(storage, &database, &mut screen)?;
-    refresh(storage, &database, &mut last_closed, &mut screen)?;
+    load_files(storage, &database, &mut colours, &mut screen)?;
+    refresh(
+        storage,
+        &database,
+        &mut last_closed,
+        &mut colours,
+        &mut screen,
+    )?;
 
-    let mut news = News::ask(fs, clock, programs);
     let mut tui = Tui::open()?;
+    let mut close_failures = 0;
+    let mut close_at = Instant::now();
+    let mut refresh_at = Instant::now() + REFRESH;
     loop {
+        let ended = service.look(storage, &database, Duration::ZERO)?;
+        // An interrupted or failed agent sends no stop; after a stop its iteration is closed
+        // already. One that cannot be closed now is tried again later, not at every key: each
+        // try walks the whole project.
+        match service.unclosed() {
+            None => close_failures = 0,
+            Some(_) if Instant::now() < close_at => {}
+            Some(opened_ns) => {
+                match turn::abandon(fs, storage, scope, clock, project, Some(opened_ns)) {
+                    Ok(()) => {
+                        service.closed();
+                        if close_failures >= CLOSE_TRIES {
+                            screen.clear_notice();
+                        }
+                        refresh(
+                            storage,
+                            &database,
+                            &mut last_closed,
+                            &mut colours,
+                            &mut screen,
+                        )?;
+                    }
+                    Err(error) => {
+                        close_failures += 1;
+                        close_at = Instant::now() + REFRESH;
+                        if close_failures == CLOSE_TRIES {
+                            screen.set_notice(text::iteration_left_open(&error));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ended) = ended {
+            refresh(
+                storage,
+                &database,
+                &mut last_closed,
+                &mut colours,
+                &mut screen,
+            )?;
+            let left = screen.waiting().len();
+            match ended {
+                Ended::Finished(said) if left > 0 => {
+                    screen.set_notice(text::agent_left_dialogs(left, &said));
+                }
+                Ended::Finished(_) | Ended::Stopped => {}
+                Ended::Lost(error) => screen.set_notice(text::agent_lost(&error)),
+            }
+        }
+        screen.set_service(service.doing(), service.ask());
         screen.set_later(news.later(fs, clock));
-        tui.draw(&screen)?;
+        if colours.came() {
+            let pieces = colours.pieces(screen.lines());
+            screen.set_pieces(pieces);
+        }
+        let hidden = tui.draw(&screen)?;
+        screen.limit_question_scroll(hidden);
 
-        let Some(key) = tui.next_key(REFRESH)? else {
-            refresh(storage, &database, &mut last_closed, &mut screen)?;
+        let mut wait = refresh_at.saturating_duration_since(Instant::now());
+        // The last of them may have come while the screen was drawn.
+        if colours.waits() || colours.came() {
+            wait = wait.min(COLOURS);
+        }
+        let Some(key) = tui.next_key(wait)? else {
+            if Instant::now() >= refresh_at {
+                refresh(
+                    storage,
+                    &database,
+                    &mut last_closed,
+                    &mut colours,
+                    &mut screen,
+                )?;
+                refresh_at = Instant::now() + REFRESH;
+            }
             continue;
         };
+        refresh_at = Instant::now() + REFRESH;
         match screen.handle(key) {
             Outcome::Quit => return Ok(()),
-            Outcome::IterationChanged => load_files(storage, &database, &mut screen)?,
+            Outcome::IterationChanged => load_files(storage, &database, &mut colours, &mut screen)?,
             // Leaving the edits of a dialog by the files leaves the iteration of that dialog: the
             // dialogs are those of the selected one again.
             Outcome::FileChanged => {
                 load_dialogs(storage, &database, &mut screen)?;
-                load_lines(storage, &database, &mut screen)?;
+                load_lines(storage, &database, &mut colours, &mut screen)?;
             }
             // The iterations are listed anew too: their rows count the open dialogs, and a new
             // dialog may be carried into later ones.
@@ -101,18 +231,81 @@ pub fn run(
             }
             Outcome::OpenSessions => screen.show_sessions(storage.sessions(&database)?),
             Outcome::Sessions(ask) => {
-                change_sessions(storage, &database, clock.now_ns(), ask, &mut screen)?;
+                change_sessions(
+                    storage,
+                    &database,
+                    clock.now_ns(),
+                    ask,
+                    &mut colours,
+                    &mut screen,
+                )?;
             }
-            Outcome::StopChanged => load_lines(storage, &database, &mut screen)?,
+            Outcome::StopChanged => load_lines(storage, &database, &mut colours, &mut screen)?,
             // The stop in the row of the deleted tour is selected then.
             Outcome::DeleteTour(tour) => {
                 storage.delete_tour(&database, tour)?;
                 screen.set_tours(storage.tours(&database)?);
-                load_lines(storage, &database, &mut screen)?;
+                load_lines(storage, &database, &mut colours, &mut screen)?;
             }
+            Outcome::SendDialogs { abandon } => {
+                let closed = if abandon {
+                    turn::abandon(fs, storage, scope, clock, project, None)
+                } else {
+                    Ok(())
+                };
+                match closed {
+                    Ok(()) => send_dialogs(storage, project, service, &mut screen)?,
+                    Err(error) => screen.set_notice(text::iteration_left_open(&error)),
+                }
+                refresh(
+                    storage,
+                    &database,
+                    &mut last_closed,
+                    &mut colours,
+                    &mut screen,
+                )?;
+            }
+            Outcome::StopAgent => service.stop(),
+            Outcome::AnswerAgent(choice) => service.answer(choice),
             Outcome::Nothing => {}
         }
     }
+}
+
+/// Sends the dialogs of `project` that wait for the agent to the agent `service`; tells the
+/// reviewer on `screen` when there is none, or why the agent did not start.
+///
+/// Nothing is sent while an iteration is open: the changes of two agents would mix in it. The
+/// reviewer is asked about it then.
+///
+/// # Errors
+///
+/// Returns the error of the database.
+fn send_dialogs<P: Programs>(
+    storage: &impl Storage,
+    project: &Project,
+    service: &mut Service<P>,
+    screen: &mut Screen,
+) -> io::Result<()> {
+    let database = project.database();
+    let waiting = storage.pending_dialogs(&database)?;
+    if waiting.is_empty() {
+        screen.set_notice(text::no_dialogs_to_send());
+        return Ok(());
+    }
+    if storage.open_iteration(&database)?.is_some() {
+        screen.ask_abandon();
+        return Ok(());
+    }
+
+    match service.send(storage, project, &waiting) {
+        Ok(()) => {}
+        Err(StartError::NotInstalled(adapter)) => {
+            screen.set_notice(text::adapter_missing(adapter.program, adapter.package));
+        }
+        Err(StartError::Io(error)) => screen.set_notice(text::agent_not_started(&error)),
+    }
+    Ok(())
 }
 
 /// Makes the change of the sessions `ask` at `now_ns` in the database at `database`. A new or
@@ -127,6 +320,7 @@ fn change_sessions(
     database: &Path,
     now_ns: i128,
     ask: Ask,
+    colours: &mut Colours,
     screen: &mut Screen,
 ) -> io::Result<()> {
     match ask {
@@ -145,7 +339,7 @@ fn change_sessions(
     screen.session_changed();
     screen.set_tours(storage.tours(database)?);
     load_iterations(storage, database, screen)?;
-    load_files(storage, database, screen)
+    load_files(storage, database, colours, screen)
 }
 
 /// Writes the message of the reviewer `send` at `now_ns` to the database at `database`, or the
@@ -369,6 +563,7 @@ fn refresh(
     storage: &impl Storage,
     database: &Path,
     last_closed: &mut Option<IterationId>,
+    colours: &mut Colours,
     screen: &mut Screen,
 ) -> io::Result<()> {
     // The agent is in its turn while an iteration is open; the history grows in it too.
@@ -385,6 +580,13 @@ fn refresh(
         screen.set_taken(taken);
         load_dialogs(storage, database, screen)?;
     }
+    // An answer in words only takes no dialog, and its iteration may leave no trace: that the
+    // dialog waits no more is what tells of it.
+    let waiting = storage.pending_dialogs(database)?;
+    if waiting != screen.waiting() {
+        screen.set_waiting(waiting);
+        load_dialogs(storage, database, screen)?;
+    }
 
     let newest = storage.last_closed_iteration(database)?;
     if newest == *last_closed {
@@ -393,7 +595,7 @@ fn refresh(
     *last_closed = newest;
 
     if load_iterations(storage, database, screen)? {
-        load_files(storage, database, screen)?;
+        load_files(storage, database, colours, screen)?;
     }
 
     Ok(())
@@ -434,13 +636,18 @@ pub fn shown(storage: &impl Storage, database: &Path) -> io::Result<Vec<Iteratio
 }
 
 /// Loads the files and the dialogs of the selected iterations of `screen` from the database at
-/// `database`, and the lines of the first file. Files are marked reviewed in one iteration
-/// only.
+/// `database`, and the lines of the first file; the `colours` of the others are read ahead.
+/// Files are marked reviewed in one iteration only.
 ///
 /// # Errors
 ///
 /// Returns the error of the database.
-fn load_files(storage: &impl Storage, database: &Path, screen: &mut Screen) -> io::Result<()> {
+fn load_files(
+    storage: &impl Storage,
+    database: &Path,
+    colours: &mut Colours,
+    screen: &mut Screen,
+) -> io::Result<()> {
     let (files, reviewed) = match screen.selected_span() {
         Some(span) if span.first == span.last => (
             storage.iteration_files(database, span)?,
@@ -449,24 +656,33 @@ fn load_files(storage: &impl Storage, database: &Path, screen: &mut Screen) -> i
         Some(span) => (storage.iteration_files(database, span)?, Vec::new()),
         None => (Vec::new(), Vec::new()),
     };
+    if let Some(span) = screen.selected_span() {
+        colours.ahead(span, files.clone());
+    }
     screen.set_files(files);
     screen.set_reviewed(reviewed);
 
     load_dialogs(storage, database, screen)?;
-    load_lines(storage, database, screen)
+    load_lines(storage, database, colours, screen)
 }
 
 /// Loads the lines of the selected file of `screen` from the database at `database`, in the view
 /// the screen asks for: the diff or the whole file. When the screen shows the edits of a
 /// dialog, the lines are of the file of the selected edit, as that edit alone changed it; none
 /// for an edit that changed no file. The origin row is the dialog's file in its iteration.
+/// The lines have their `colours` as far as they are known; the rest comes later.
 ///
 /// # Errors
 ///
 /// Returns the error of the database.
-fn load_lines(storage: &impl Storage, database: &Path, screen: &mut Screen) -> io::Result<()> {
+fn load_lines(
+    storage: &impl Storage,
+    database: &Path,
+    colours: &mut Colours,
+    screen: &mut Screen,
+) -> io::Result<()> {
     let shown = match screen.panel() {
-        Panel::Tours(_) => return load_stop(storage, database, screen),
+        Panel::Tours(_) => return load_stop(storage, database, colours, screen),
         Panel::Edits(_) => match screen.selected_edit() {
             Some(EditRow {
                 edit: Some(edit),
@@ -500,14 +716,15 @@ fn load_lines(storage: &impl Storage, database: &Path, screen: &mut Screen) -> i
         },
     };
     let Some((path, status, versions)) = shown else {
+        colours.show_none();
         screen.set_lines(Vec::new(), Vec::new(), Vec::new());
         return Ok(());
     };
     let lines = match screen.view() {
-        View::Diff => diff::lines(status, &versions),
+        View::Diff => diff::lines_with_words(status, &versions),
         View::File => diff::file_lines(status, &versions),
     };
-    let pieces = pieces(&path, &versions, &lines);
+    let pieces = colours.show(&path, &versions, &lines);
     screen.set_lines(lines, pieces, diff::whole_anchors(&versions));
 
     Ok(())
@@ -520,12 +737,18 @@ fn load_lines(storage: &impl Storage, database: &Path, screen: &mut Screen) -> i
 /// # Errors
 ///
 /// Returns the error of the database.
-fn load_stop(storage: &impl Storage, database: &Path, screen: &mut Screen) -> io::Result<()> {
+fn load_stop(
+    storage: &impl Storage,
+    database: &Path,
+    colours: &mut Colours,
+    screen: &mut Screen,
+) -> io::Result<()> {
     if let Some(tour) = screen.unopened_tour() {
         storage.open_tour(database, tour)?;
         screen.set_tours(storage.tours(database)?);
     }
     let Some((tour, stop)) = screen.selected_stop() else {
+        colours.show_none();
         screen.set_lines(Vec::new(), Vec::new(), Vec::new());
         return Ok(());
     };
@@ -539,36 +762,8 @@ fn load_stop(storage: &impl Storage, database: &Path, screen: &mut Screen) -> io
         after,
     };
     let lines = diff::file_lines(Status::Modified, &versions);
-    let pieces = pieces(&path, &versions, &lines);
+    let pieces = colours.show(&path, &versions, &lines);
     screen.set_lines(lines, pieces, diff::whole_anchors(&versions));
 
     Ok(())
-}
-
-/// Returns the code of each of `lines` of the file at `path` in pieces by kind, in the same
-/// order: the line before or after takes the pieces of its number in the whole version, which
-/// is read at once.
-fn pieces(path: &RelPath, versions: &Versions, lines: &[ShownLine]) -> Vec<Vec<Piece>> {
-    let version = |content| syntax::lines(path, &diff::text_of(content).unwrap_or_default());
-    let before = version(versions.before.as_ref());
-    let after = version(versions.after.as_ref());
-
-    lines
-        .iter()
-        .map(|line| {
-            let Some(anchor) = line.anchor() else {
-                return Vec::new();
-            };
-            let version = match anchor.side {
-                Side::Before => &before,
-                Side::After => &after,
-            };
-            anchor
-                .line
-                .checked_sub(1)
-                .and_then(|index| version.get(index))
-                .cloned()
-                .unwrap_or_default()
-        })
-        .collect()
 }

@@ -14,6 +14,7 @@ use crate::project::Project;
 use crate::reconcile;
 use crate::report_once;
 use crate::text;
+use crate::turn;
 
 /// Handles the event of the agent read from `input` and returns the text for stdout, if there
 /// is one.
@@ -24,11 +25,14 @@ use crate::text;
 ///
 /// The project is looked for from the `cwd` of the event. When the event cannot be read, it is
 /// looked for from the current directory, so that the failure still reaches the log.
+///
+/// `service` is whether the event is of an agent gloss started itself.
 pub fn run(
     fs: &impl Fs,
     storage: &impl Storage,
     scope: &impl Scope,
     clock: &impl Clock,
+    service: bool,
     input: &[u8],
 ) -> Option<String> {
     let parsed = agent::parse(input);
@@ -43,8 +47,12 @@ pub fn run(
             let name = input.event.name().to_owned();
             let handled = match input.event {
                 // The agent learns how to work with gloss where its context starts.
-                Event::Start => Ok(Some(Answer::Instructions(text::instructions()))),
-                Event::Prompt(text) => prompt(storage, clock, &project, &text),
+                Event::Start => Ok(Some(Answer::Instructions(text::instructions(service)))),
+                Event::Prompt(text) => {
+                    // The prompt of a service conversation is gloss's, not the person's.
+                    let text = (!service).then_some(text.as_str());
+                    prompt(storage, clock, &project, text)
+                }
                 Event::Stop => stop(fs, storage, scope, clock, &project),
                 Event::Edit(paths) => edit(storage, &project, &cwd, &paths),
                 Event::Other(_) => Ok(None),
@@ -66,8 +74,9 @@ pub fn run(
     Some(answer.to_output())
 }
 
-/// Adds the person's prompt `text` to the open iteration of `project`; opens one when there is
-/// none. Tells the agent which dialogs wait for its answer; says nothing when none does.
+/// Adds the person's prompt `text`, `None` for a prompt of gloss itself, to the open iteration of
+/// `project`; opens one when there is none. Tells the agent which dialogs wait for its answer;
+/// says nothing when none does.
 ///
 /// # Errors
 ///
@@ -76,7 +85,7 @@ fn prompt(
     storage: &impl Storage,
     clock: &impl Clock,
     project: &Project,
-    text: &str,
+    text: Option<&str>,
 ) -> io::Result<Option<Answer>> {
     let database = project.database();
     storage.add_prompt(&database, text, clock.now_ns())?;
@@ -142,10 +151,9 @@ fn pending_files_among(
 
 /// Closes the open iteration of `project` with the changes of the turn.
 ///
-/// Without an open iteration nothing is done. An iteration without changes is deleted with its
-/// prompts. When the walk meets paths it cannot read that the agent was not told about, the
-/// agent is kept from stopping and told; the iteration stays open then and closes on the next
-/// stop, together with what the agent does in reply.
+/// Without an open iteration nothing is done. When the walk meets paths it cannot read that the
+/// agent was not told about, the agent is kept from stopping and told; the iteration stays open
+/// then and closes on the next stop, together with what the agent does in reply.
 ///
 /// The agent is kept from stopping once in an iteration, with every reason there is: a dialog
 /// taken and not answered, and files of dialogs that wait for it changed outside the window of
@@ -202,22 +210,7 @@ fn stop(
             return Ok(Some(Answer::Block(reasons.join("\n\n"))));
         }
     }
-    // A take of a dialog may have written the changes of the turn already; a take left open is
-    // recorded even without changes.
-    if now.changes.is_empty()
-        && iteration.taken.is_none()
-        && !storage.has_edits(&database, iteration.id)?
-    {
-        storage.delete_iteration(&database, iteration.id)?;
-    } else {
-        storage.close_iteration(
-            &database,
-            iteration.id,
-            clock.now_ns(),
-            now.changes,
-            iteration.taken,
-        )?;
-    }
+    turn::close(storage, &database, &iteration, now.changes, clock.now_ns())?;
 
     Ok(None)
 }

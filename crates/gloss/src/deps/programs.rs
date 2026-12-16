@@ -1,12 +1,60 @@
-//! Running other programs of the system.
+//! Running other programs: once, until they end, or started to be talked to by lines. How a
+//! program knows that gloss started it is known only here.
 
+use std::collections::VecDeque;
+use std::env;
 use std::ffi::OsStr;
-use std::io;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Is the environment variable a program started by [`Programs::start`] has, and so does every
+/// program it runs: the hook of gloss is one of them.
+const STARTED_BY_GLOSS: &str = "GLOSS_SERVICE";
+
+/// Is how long a started program gets to end by itself once its input is closed.
+const LEAVE: Duration = Duration::from_secs(2);
+
+/// Is how many of the last lines of stderr are kept of a started program.
+const COMPLAINT_LINES: usize = 5;
+
+/// Is a started program: gloss says lines to its stdin and hears lines from its stdout. When it
+/// is dropped, the program ends.
+pub trait Talk {
+    /// Writes `line` to the program.
+    fn say(&mut self, line: &str) -> io::Result<()>;
+
+    /// Waits up to `wait` for a line of the program.
+    fn hear(&mut self, wait: Duration) -> Heard;
+}
+
+/// Is what came from a started program.
+pub enum Heard {
+    /// Is a line, without its end.
+    Line(String),
+    /// Is nothing yet.
+    Nothing,
+    /// Is the program being over, with the last lines it wrote to stderr; empty when it wrote
+    /// none.
+    Ended(String),
+}
 
 /// Is the programs of the system as the rest of gloss sees them.
 pub trait Programs {
+    /// Is a started program.
+    type Talk: Talk;
+
+    /// Starts `program`, the name of a program the person installed, in the directory `dir`.
+    ///
+    /// A program that is not installed is an error of kind `NotFound`.
+    fn start(&self, program: &str, dir: &Path) -> io::Result<Self::Talk>;
+
+    /// Returns whether this gloss runs inside a program that gloss started.
+    fn started_by_gloss(&self) -> bool;
+
     /// Runs `program` with `args` until it ends and returns what it wrote to stdout; it gets no
     /// input and writes nothing to the terminal. `program` is a path, or the bare name of a
     /// program that comes with the system.
@@ -21,6 +69,54 @@ pub trait Programs {
 pub struct OsPrograms;
 
 impl Programs for OsPrograms {
+    type Talk = OsTalk;
+
+    fn start(&self, program: &str, dir: &Path) -> io::Result<OsTalk> {
+        let mut child = Command::new(installed(program))
+            .current_dir(dir)
+            .env(STARTED_BY_GLOSS, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| io::Error::new(error.kind(), format!("{program}: {error}")))?;
+
+        let (line, lines) = mpsc::channel();
+        if let Some(output) = child.stdout.take() {
+            thread::spawn(move || {
+                each_line(output, |text| line.send(text).is_ok());
+            });
+        }
+        // It is read even when nobody asks for it: a full pipe would stop the program.
+        let (last, complaint) = mpsc::channel();
+        if let Some(errors) = child.stderr.take() {
+            thread::spawn(move || {
+                let mut kept = VecDeque::new();
+                each_line(errors, |text| {
+                    if !text.trim().is_empty() {
+                        kept.push_back(text);
+                    }
+                    if kept.len() > COMPLAINT_LINES {
+                        kept.pop_front();
+                    }
+                    true
+                });
+                let _ = last.send(Vec::from(kept).join("\n"));
+            });
+        }
+
+        Ok(OsTalk {
+            input: child.stdin.take(),
+            child,
+            lines,
+            complaint,
+        })
+    }
+
+    fn started_by_gloss(&self) -> bool {
+        env::var_os(STARTED_BY_GLOSS).is_some()
+    }
+
     fn run(&self, program: &OsStr, args: &[&OsStr]) -> io::Result<String> {
         let output = Command::new(located(program))
             .args(args)
@@ -42,6 +138,107 @@ impl Programs for OsPrograms {
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+/// Is a program of the operating system started by gloss.
+pub struct OsTalk {
+    /// Is the program.
+    child: Child,
+    /// Is its stdin; closed, it tells the program to end.
+    input: Option<ChildStdin>,
+    /// Is where the lines of its stdout come; closed when the stdout is.
+    lines: Receiver<String>,
+    /// Is where the last lines of its stderr come, once the stderr is closed.
+    complaint: Receiver<String>,
+}
+
+impl Talk for OsTalk {
+    fn say(&mut self, line: &str) -> io::Result<()> {
+        let Some(input) = self.input.as_mut() else {
+            return Ok(());
+        };
+        input.write_all(format!("{line}\n").as_bytes())?;
+
+        input.flush()
+    }
+
+    fn hear(&mut self, wait: Duration) -> Heard {
+        match self.lines.recv_timeout(wait) {
+            Ok(line) => Heard::Line(line),
+            Err(RecvTimeoutError::Timeout) => Heard::Nothing,
+            // The two streams close one after another, so the last words may be on their way.
+            Err(RecvTimeoutError::Disconnected) => Heard::Ended(
+                self.complaint
+                    .recv_timeout(Duration::from_millis(500))
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+}
+
+impl Drop for OsTalk {
+    fn drop(&mut self) {
+        // A program that is asked to end ends its own programs too; a killed one leaves them.
+        drop(self.input.take());
+        let until = Instant::now() + LEAVE;
+        while Instant::now() < until {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // There is nobody to tell about an error here.
+        #[cfg(windows)]
+        kill_started_by(&self.child);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Kills `child` with every program it started: the `cmd` npm makes starts Node.js, which would
+/// outlive it.
+#[cfg(windows)]
+fn kill_started_by(child: &Child) {
+    let _ = Command::new(located(OsStr::new("taskkill")))
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .output();
+}
+
+/// Calls `take` with each line of `stream`, without its end, until the stream closes or `take`
+/// returns `false`.
+fn each_line(stream: impl Read, mut take: impl FnMut(String) -> bool) {
+    let mut stream = BufReader::new(stream);
+    let mut line = Vec::new();
+    while stream
+        .read_until(b'\n', &mut line)
+        .is_ok_and(|read| read > 0)
+    {
+        let text = String::from_utf8_lossy(&line);
+        if !take(text.trim_end_matches(['\r', '\n']).to_owned()) {
+            return;
+        }
+        line.clear();
+    }
+}
+
+/// Returns where the program `name` the person installed is: the system looks it up in `PATH`.
+#[cfg(unix)]
+fn installed(name: &str) -> PathBuf {
+    PathBuf::from(name)
+}
+
+/// Returns where the program `name` the person installed is: in `PATH`, as an `exe` or as the
+/// `cmd` npm makes, which the system does not look for by itself.
+#[cfg(windows)]
+fn installed(name: &str) -> PathBuf {
+    let path = env::var_os("PATH").unwrap_or_default();
+
+    env::split_paths(&path)
+        .flat_map(|dir| ["exe", "cmd"].map(|extension| dir.join(format!("{name}.{extension}"))))
+        .find(|program| program.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Returns where `program` is: the system looks a bare name up in `PATH`.

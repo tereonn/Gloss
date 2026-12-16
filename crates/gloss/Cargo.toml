@@ -13,7 +13,9 @@ jiff = "1"
 # `unstable-rendered-line-info`: how many rows a wrapped paragraph takes, to keep its end in sight.
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
-similar = "3"
+# `inline`, `unicode`: which words of a changed line differ.
+similar = { version = "3", features = ["inline", "unicode"] }
 serde_json ={ version = "1.0", features = ["preserve_order"] }
 # Grammars built in; `regex-fancy`: a regex engine in Rust instead of the C Oniguruma.
 syntect ={ version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+terminal-colorsaurus = "1"

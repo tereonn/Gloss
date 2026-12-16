@@ -81,6 +81,9 @@ pub struct Shown {
     /// the message is about, as git writes a diff: the lines it points to with their hunk
     /// around, or the whole diff of the file; `None` for a message about no edit.
     pub diffs: Vec<Option<String>>,
+    /// Is what the person asked the agent for in the iterations the dialog was started on,
+    /// oldest first: why the lines were written.
+    pub requests: Vec<String>,
 }
 
 /// Returns the dialog numbered `dialog` of the project gloss is connected to in the current
@@ -216,12 +219,15 @@ fn shown(
         diffs.push(Some(git(path, pointed)));
     }
 
+    let requests = storage.prompts(&database, span)?;
+
     Ok(Shown {
         dialog,
         code,
         now,
         numbers,
         diffs,
+        requests,
     })
 }
 

@@ -32,7 +32,8 @@ use crate::target::{LineRef, Side, Target};
 /// the agent took and has not answered yet, and whether a stop was held for it. An edit is the
 /// system's, or the agent's for a dialog: then it names the dialog and the answer that closed
 /// it; without the answer the system closed it. A dialog's id is the number the agent names
-/// it by, so the id of a deleted dialog is never given again.
+/// it by, so the id of a deleted dialog is never given again. A session keeps the id of the
+/// conversation gloss itself had with the agent in it, as the agent gave it.
 const SCHEMA: &str = "
 CREATE TABLE agents (
     name TEXT PRIMARY KEY
@@ -111,7 +112,8 @@ CREATE TABLE sessions (
     name TEXT,
     iteration_id INTEGER NOT NULL REFERENCES iterations(id),
     active INTEGER NOT NULL,
-    created_ns INTEGER NOT NULL
+    created_ns INTEGER NOT NULL,
+    conversation TEXT
 );
 CREATE TABLE tours (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,9 +134,13 @@ CREATE TABLE stops (
 );
 ";
 
-/// Is the version of [`SCHEMA`], kept as the `user_version` of the database. There are no
-/// migrations: a database of another version is refused, and the project is connected anew.
-const SCHEMA_VERSION: i64 = 15;
+/// Is the version of [`SCHEMA`], kept as the `user_version` of the database. A database of the
+/// version before it is brought to it by [`MIGRATION`] when it is opened; one of any other
+/// version is refused, and the project is connected anew.
+const SCHEMA_VERSION: i64 = 16;
+
+/// Is how a database of version 15, that of the first releases, becomes one of version 16.
+const MIGRATION: &str = "ALTER TABLE sessions ADD COLUMN conversation TEXT";
 
 /// Is the condition on a dialog aliased `d` that it is in the active session: started in an
 /// iteration after its mark. Iterations get greater ids as they come. Only these dialogs are
@@ -232,6 +238,8 @@ pub struct Session {
     pub mark: IterationId,
     /// Is whether it is the active one.
     pub active: bool,
+    /// Is the conversation gloss itself had with the agent in it, if any, by the agent's id.
+    pub conversation: Option<String>,
 }
 
 /// Is a closed iteration.
@@ -534,21 +542,22 @@ pub trait Storage {
     fn open_iteration(&self, database: &Path) -> io::Result<Option<Iteration>>;
 
     /// Adds the person's prompt `text`, sent at `now_ns`, to the open iteration; when there is
-    /// none, opens one at `now_ns`.
+    /// none, opens one at `now_ns`. `None` is a prompt that is not the person's: the iteration
+    /// is opened, and nothing is added to it.
     ///
     /// Either everything is written or nothing is.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    fn add_prompt(&self, database: &Path, text: &str, now_ns: i128) -> io::Result<()>;
+    fn add_prompt(&self, database: &Path, text: Option<&str>, now_ns: i128) -> io::Result<()>;
 
     /// Closes `iteration` at `now_ns` with `changes`.
     ///
     /// With `taken`, the dialog the agent took and did not answer, the changes are written as
     /// the agent's edit for it without an answer, even when there are none: the edit was closed
     /// by the system, not by the agent. Otherwise they are one edit of the system, when there
-    /// are any.
+    /// are any. When `iteration` is not open any more, nothing is done.
     ///
     /// Either everything is written or nothing is.
     ///
@@ -612,7 +621,7 @@ pub trait Storage {
     /// Removes the open `iteration` that changed nothing: its prompts, and its edits with their
     /// states, if any. Its tours move to the last closed iteration, whose files are the same.
     /// The caller checks that it changed nothing ([`Storage::has_edits`]); dialogs and marks
-    /// never point to an open iteration.
+    /// never point to an open iteration. When `iteration` is not open any more, nothing is done.
     ///
     /// # Errors
     ///
@@ -685,6 +694,13 @@ pub trait Storage {
     ///
     /// Returns the error of the database.
     fn footprint(&self, database: &Path) -> io::Result<Footprint>;
+
+    /// Returns the texts of the person's prompts in the iterations of `span`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn prompts(&self, database: &Path, span: Span) -> io::Result<Vec<String>>;
 
     /// Returns the files the iterations of `span` changed, by path, each with its latest
     /// status in them.
@@ -857,6 +873,19 @@ pub trait Storage {
     /// Returns the error of the database.
     fn activate_session(&self, database: &Path, session: SessionId) -> io::Result<()>;
 
+    /// Keeps `conversation`, the one gloss itself has with the agent in `session`, by the
+    /// agent's id, instead of the one before.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn set_conversation(
+        &self,
+        database: &Path,
+        session: SessionId,
+        conversation: &str,
+    ) -> io::Result<()>;
+
     /// Deletes the mark of `session`, unless it is the active one or the session of the whole
     /// history.
     ///
@@ -905,6 +934,7 @@ pub trait Storage {
 }
 
 /// Is the storage in an SQLite file.
+#[derive(Clone, Copy)]
 pub struct SqliteStorage;
 
 impl Storage for SqliteStorage {
@@ -1002,7 +1032,7 @@ impl Storage for SqliteStorage {
         }))
     }
 
-    fn add_prompt(&self, database: &Path, text: &str, now_ns: i128) -> io::Result<()> {
+    fn add_prompt(&self, database: &Path, text: Option<&str>, now_ns: i128) -> io::Result<()> {
         let now = to_db(now_ns)?;
         let mut connection = open_existing(database)?;
         // Immediate: the write lock is taken before the lookup, so that two prompts at once
@@ -1032,12 +1062,14 @@ impl Storage for SqliteStorage {
             transaction.last_insert_rowid()
         };
 
-        transaction
-            .execute(
-                "INSERT INTO prompts (iteration_id, text, created_ns) VALUES (?1, ?2, ?3)",
-                params![iteration, text, now],
-            )
-            .map_err(io::Error::other)?;
+        if let Some(text) = text {
+            transaction
+                .execute(
+                    "INSERT INTO prompts (iteration_id, text, created_ns) VALUES (?1, ?2, ?3)",
+                    params![iteration, text, now],
+                )
+                .map_err(io::Error::other)?;
+        }
 
         transaction.commit().map_err(io::Error::other)
     }
@@ -1052,7 +1084,12 @@ impl Storage for SqliteStorage {
     ) -> io::Result<()> {
         let now = to_db(now_ns)?;
         let mut connection = open_existing(database)?;
-        let transaction = connection.transaction().map_err(io::Error::other)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        if !is_open(&transaction, iteration)? {
+            return Ok(());
+        }
 
         match taken {
             Some(dialog) => insert_agent_edit(&transaction, iteration, dialog, None, now, changes)?,
@@ -1112,7 +1149,12 @@ impl Storage for SqliteStorage {
 
     fn delete_iteration(&self, database: &Path, iteration: IterationId) -> io::Result<()> {
         let mut connection = open_existing(database)?;
-        let transaction = connection.transaction().map_err(io::Error::other)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        if !is_open(&transaction, iteration)? {
+            return Ok(());
+        }
 
         transaction
             .execute(
@@ -1403,6 +1445,19 @@ impl Storage for SqliteStorage {
         }
 
         transaction.commit().map_err(io::Error::other)
+    }
+
+    fn prompts(&self, database: &Path, span: Span) -> io::Result<Vec<String>> {
+        let connection = open_existing(database)?;
+
+        let mut select = connection
+            .prepare("SELECT text FROM prompts WHERE iteration_id BETWEEN ?1 AND ?2 ORDER BY id")
+            .map_err(io::Error::other)?;
+        select
+            .query_map(params![span.first.0, span.last.0], |row| row.get(0))
+            .map_err(io::Error::other)?
+            .map(|row| row.map_err(io::Error::other))
+            .collect()
     }
 
     fn iteration_files(&self, database: &Path, span: Span) -> io::Result<Vec<ChangedFile>> {
@@ -1759,7 +1814,8 @@ impl Storage for SqliteStorage {
 
         let mut select = connection
             .prepare(
-                "SELECT id, name, iteration_id, active FROM sessions ORDER BY iteration_id, id",
+                "SELECT id, name, iteration_id, active, conversation FROM sessions \
+                 ORDER BY iteration_id, id",
             )
             .map_err(io::Error::other)?;
         select
@@ -1769,6 +1825,7 @@ impl Storage for SqliteStorage {
                     name: row.get(1)?,
                     mark: IterationId(row.get(2)?),
                     active: row.get(3)?,
+                    conversation: row.get(4)?,
                 })
             })
             .map_err(io::Error::other)?
@@ -1805,6 +1862,24 @@ impl Storage for SqliteStorage {
                 "UPDATE sessions SET active = (id = ?1) \
                  WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
                 params![session.0],
+            )
+            .map_err(io::Error::other)?;
+
+        Ok(())
+    }
+
+    fn set_conversation(
+        &self,
+        database: &Path,
+        session: SessionId,
+        conversation: &str,
+    ) -> io::Result<()> {
+        let connection = open_existing(database)?;
+
+        connection
+            .execute(
+                "UPDATE sessions SET conversation = ?1 WHERE id = ?2",
+                params![conversation, session.0],
             )
             .map_err(io::Error::other)?;
 
@@ -2442,18 +2517,21 @@ fn insert_path(
     Ok(())
 }
 
-/// Opens the database at `path`, which must exist and be of the version of [`SCHEMA`].
+/// Opens the database at `path`, which must exist, and brings one of the version before that of
+/// [`SCHEMA`] to it.
 ///
 /// # Errors
 ///
 /// Returns what [`open_any_version`] returns, and an error that says so when the database is
 /// of another version of the schema.
 fn open_existing(path: &Path) -> io::Result<Connection> {
-    let connection = open_any_version(path)?;
+    let mut connection = open_any_version(path)?;
 
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(io::Error::other)?;
+    let mut version = version_of(&connection)?;
+    if version == SCHEMA_VERSION - 1 {
+        migrate(&mut connection)?;
+        version = version_of(&connection)?;
+    }
     if version != SCHEMA_VERSION {
         return Err(io::Error::other(format!(
             "the history at {} is of schema version {version}, this gloss reads version \
@@ -2463,6 +2541,57 @@ fn open_existing(path: &Path) -> io::Result<Connection> {
     }
 
     Ok(connection)
+}
+
+/// Returns whether `iteration` is still open. A hook and the review may end one turn at once:
+/// the one that comes second finds its iteration closed or gone.
+///
+/// # Errors
+///
+/// Returns the error of the database.
+fn is_open(connection: &Connection, iteration: IterationId) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM iterations WHERE id = ?1 AND finished_ns IS NULL)",
+            params![iteration.0],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)
+}
+
+/// Returns the version of the schema the database of `connection` is of.
+///
+/// # Errors
+///
+/// Returns the error of the database.
+fn version_of(connection: &Connection) -> io::Result<i64> {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(io::Error::other)
+}
+
+/// Brings the database of `connection`, of the version before that of [`SCHEMA`], to it.
+/// Either all of it is done or nothing is.
+///
+/// # Errors
+///
+/// Returns the error of the database.
+fn migrate(connection: &mut Connection) -> io::Result<()> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+
+    // A hook and the review open the database at once: the other one may have been first.
+    if version_of(&transaction)? == SCHEMA_VERSION - 1 {
+        transaction
+            .execute_batch(MIGRATION)
+            .map_err(io::Error::other)?;
+        transaction
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(io::Error::other)?;
+    }
+
+    transaction.commit().map_err(io::Error::other)
 }
 
 /// Opens the database at `path`, which must exist, whatever version of the schema it is of: a

@@ -1,6 +1,7 @@
 //! Which feature serves which command, and what to give it.
 
 use crate::deps::Deps;
+use crate::deps::programs::Programs;
 use crate::deps::stdio::Stdio;
 use crate::dialog::{self, DialogError};
 use crate::init::{self, InitError, Missing};
@@ -45,15 +46,24 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
                 }
             }
         }
-        Command::Review => match review::run(&deps.fs, &deps.storage, &deps.clock, deps.programs) {
-            Ok(()) => 0,
-            Err(error) => {
-                let _ = deps
-                    .stdio
-                    .err(&format!("{}\n", text::review_failed(&error)));
-                1
+        Command::Review => {
+            let left = review::run(
+                &deps.fs,
+                &deps.storage,
+                &deps.scope,
+                &deps.clock,
+                deps.programs,
+            );
+            match left {
+                Ok(()) => 0,
+                Err(error) => {
+                    let _ = deps
+                        .stdio
+                        .err(&format!("{}\n", text::review_failed(&error)));
+                    1
+                }
             }
-        },
+        }
         Command::Update => match update::run(&deps.fs, &deps.programs, &deps.stdio) {
             Ok(updated) => {
                 let message = text::updated(Version::current(), updated);
@@ -86,7 +96,14 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
             // An empty input is not JSON, so a failed read reaches the log as an event that
             // cannot be read.
             let input = deps.stdio.read_input().unwrap_or_default();
-            let answer = hook::run(&deps.fs, &deps.storage, &deps.scope, &deps.clock, &input);
+            let answer = hook::run(
+                &deps.fs,
+                &deps.storage,
+                &deps.scope,
+                &deps.clock,
+                deps.programs.started_by_gloss(),
+                &input,
+            );
             if let Some(answer) = answer {
                 // The hook always succeeds: an answer the agent did not take changes nothing.
                 let _ = deps.stdio.out(&format!("{answer}\n"));
@@ -101,6 +118,7 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
                     shown.now.as_ref(),
                     &shown.numbers,
                     &shown.diffs,
+                    &shown.requests,
                 );
                 let _ = deps.stdio.out(&message);
                 0
@@ -120,6 +138,7 @@ pub fn route(command: Command, deps: &Deps) -> i32 {
                         shown.now.as_ref(),
                         &shown.numbers,
                         &shown.diffs,
+                        &shown.requests,
                     );
                     let _ = deps.stdio.out(&message);
                     0

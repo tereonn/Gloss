@@ -7,8 +7,10 @@ use super::compose::{Compose, Editable, Modal, Send};
 use super::edits::{EditRow, Edits};
 use super::layout::latin;
 use super::list::{moved, stepped};
+use super::service::Doing;
 use super::sessions::{Ask, Window};
 use super::tours::{Tours, Walk, stop_target};
+use crate::acp::Permission;
 use crate::carry::Carried;
 use crate::deps::storage::{
     AgentEdit, ChangedFile, Dialog, DialogId, DialogState, DiffOf, EditedFile, Footprint,
@@ -22,6 +24,10 @@ use crate::target::{LineRef, Side, Target};
 
 /// Is how many lines `Ctrl-U` and `Ctrl-D` move the cursor.
 const PAGE: usize = 20;
+
+/// Is how many rows `Ctrl-U` and `Ctrl-D` scroll the question of the agent: less than its
+/// window has in a common terminal, so that no row is passed over.
+const QUESTION_PAGE: usize = 5;
 
 /// Is a closed iteration as the reviewer sees it.
 pub struct IterationSummary {
@@ -121,6 +127,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("j k ↑ ↓", "move in the column"),
             ("T", "tours instead of dialogs; T back"),
             ("s", "sessions"),
+            ("a", "send the waiting dialogs"),
+            ("a while it works", "stop the agent, or answer it"),
             ("?", "this help; any key closes it"),
             ("q q / Esc Esc", "leave the review"),
             ("Ctrl-C", "leave at once"),
@@ -203,6 +211,16 @@ pub enum Quit {
     Escape,
 }
 
+/// Is a question about the agent, asked before `y` does it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AgentQuestion {
+    /// Is whether to stop the agent gloss started.
+    Stop,
+    /// Is whether to close the iteration of another agent, which may have been interrupted, and
+    /// send the dialogs.
+    Abandon,
+}
+
 /// Is how the middle column shows the selected file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -238,6 +256,16 @@ pub enum Outcome {
     StopChanged,
     /// Is a tour to be deleted; the tours are to be loaded anew then.
     DeleteTour(TourId),
+    /// Is the dialogs that wait for the agent to be sent to it; when `abandon`, the iteration
+    /// another agent left open is closed first.
+    SendDialogs {
+        /// Is whether the open iteration is to be closed.
+        abandon: bool,
+    },
+    /// Is the agent gloss started to be stopped.
+    StopAgent,
+    /// Is the question of that agent to be answered with its choice of this index.
+    AnswerAgent(usize),
     /// Is the reviewer leaving.
     Quit,
 }
@@ -281,6 +309,22 @@ pub struct Screen {
     taken: Option<DialogId>,
     /// Is whether the agent is in its turn: an iteration is open.
     working: bool,
+    /// Is the dialogs that wait for the agent, as of the last look.
+    waiting: Vec<DialogId>,
+    /// Is what the agent gloss started itself is doing.
+    service: Doing,
+    /// Is the question of that agent whether it may do something.
+    permission: Option<Permission>,
+    /// Is the index of the selected choice in the window of that question; `None` while the
+    /// window is closed. Only the reviewer opens it: a window that came by itself would take a
+    /// key meant for something else as the answer.
+    choosing: Option<usize>,
+    /// Is how many rows of that question are scrolled away above its window.
+    question_scroll: usize,
+    /// Is the question about the agent; `y` answers it.
+    agent_question: Option<AgentQuestion>,
+    /// Is what the reviewer has to know about the agent; it stays until `Esc` or `a`.
+    notice: Option<String>,
     /// Is how many times the screen looked at the database; the spinner of the working agent
     /// steps with it.
     looks: usize,
@@ -337,6 +381,13 @@ impl Screen {
             carried: Vec::new(),
             taken: None,
             working: false,
+            waiting: Vec::new(),
+            service: Doing::Nothing,
+            permission: None,
+            choosing: None,
+            question_scroll: 0,
+            agent_question: None,
+            notice: None,
             looks: 0,
             footprint: None,
             later: None,
@@ -503,6 +554,11 @@ impl Screen {
         self.follow_cursor();
     }
 
+    /// Takes `pieces`, the code of each shown line by kind, anew: more of it is known.
+    pub fn set_pieces(&mut self, pieces: Vec<Vec<Piece>>) {
+        self.pieces = pieces;
+    }
+
     /// Returns the iterations of the diff whose dialogs are to be loaded: of the diff the
     /// dialog whose edits are shown was started on, or else the selected ones.
     pub fn dialogs_of(&self) -> Option<Span> {
@@ -531,6 +587,125 @@ impl Screen {
     /// Returns whether the agent is in its turn.
     pub fn working(&self) -> bool {
         self.working
+    }
+
+    /// Keeps `waiting`, the dialogs that wait for the agent.
+    pub fn set_waiting(&mut self, waiting: Vec<DialogId>) {
+        self.waiting = waiting;
+    }
+
+    /// Returns the dialogs that wait for the agent.
+    pub fn waiting(&self) -> &[DialogId] {
+        &self.waiting
+    }
+
+    /// Keeps what the agent gloss started is `doing` and its question `permission`; the window
+    /// of another question closes.
+    pub fn set_service(&mut self, doing: Doing, permission: Option<&Permission>) {
+        self.service = doing;
+        if self.permission.as_ref() != permission {
+            self.permission = permission.cloned();
+            self.choosing = None;
+        }
+    }
+
+    /// Returns what the agent gloss started is doing.
+    pub fn service(&self) -> Doing {
+        self.service
+    }
+
+    /// Returns the question of the agent gloss started, while it waits for the answer.
+    pub fn permission(&self) -> Option<&Permission> {
+        self.permission.as_ref()
+    }
+
+    /// Returns the question of the agent and the index of its selected choice, while its window
+    /// is open.
+    pub fn choosing(&self) -> Option<(&Permission, usize)> {
+        Some((self.permission.as_ref()?, self.choosing?))
+    }
+
+    /// Returns how many rows of the agent's question are scrolled away above its window.
+    pub fn question_scroll(&self) -> usize {
+        self.question_scroll
+    }
+
+    /// Keeps the question of the agent from being scrolled further than `most` rows, where its
+    /// end is in sight: how many rows it takes is known once it is drawn.
+    pub fn limit_question_scroll(&mut self, most: usize) {
+        self.question_scroll = self.question_scroll.min(most);
+    }
+
+    /// Returns the question about the agent, while it stands.
+    pub fn agent_question(&self) -> Option<AgentQuestion> {
+        self.agent_question
+    }
+
+    /// Tells the reviewer `notice`.
+    pub fn set_notice(&mut self, notice: String) {
+        self.notice = Some(notice);
+    }
+
+    /// Puts the notice away: it is not true any more.
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    /// Returns what the reviewer has to know about the agent, until they put it away.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Does what `a` means now: opens the question of the agent gloss started, or asks whether
+    /// to stop it, or sends the dialogs when it is not in its turn.
+    fn agent_key(&mut self) -> Outcome {
+        self.notice = None;
+        if let Some(permission) = &self.permission {
+            self.choosing = Some(permission.offered);
+            self.question_scroll = 0;
+        } else if self.service != Doing::Nothing {
+            self.agent_question = Some(AgentQuestion::Stop);
+        } else {
+            return Outcome::SendDialogs { abandon: false };
+        }
+
+        Outcome::Nothing
+    }
+
+    /// Asks whether to close the iteration another agent has open, and send the dialogs.
+    pub fn ask_abandon(&mut self) {
+        self.agent_question = Some(AgentQuestion::Abandon);
+    }
+
+    /// Applies `key` to the window of the agent's question: `j`/`k` and the arrows select an
+    /// answer, `Enter` gives it, `Ctrl-D` and `Ctrl-U` scroll what is asked, `Esc` closes the
+    /// window, and the agent waits on.
+    fn handle_choosing(&mut self, key: Key) -> Outcome {
+        let Some((permission, selected)) = self.choosing() else {
+            return Outcome::Nothing;
+        };
+        let count = permission.choices.len();
+        match command(key) {
+            Key::Interrupt => return Outcome::Quit,
+            Key::Down | Key::Char('j') => {
+                self.choosing = Some(stepped(selected, 1, count, true));
+            }
+            Key::Up | Key::Char('k') => {
+                self.choosing = Some(stepped(selected, 1, count, false));
+            }
+            Key::Enter => {
+                self.choosing = None;
+                return Outcome::AnswerAgent(selected);
+            }
+            Key::Ctrl('d') => self.question_scroll += QUESTION_PAGE,
+            Key::Ctrl('u') => {
+                self.question_scroll = self.question_scroll.saturating_sub(QUESTION_PAGE);
+            }
+            Key::Escape => self.choosing = None,
+            _ => {}
+        }
+
+        Outcome::Nothing
     }
 
     /// Returns how many times the screen looked at the database.
@@ -757,6 +932,11 @@ impl Screen {
     /// `s` opens the window of sessions; while it is open, it takes the keys. `?` shows the
     /// help on the keys; any key closes it.
     ///
+    /// `a` sends the dialogs that wait to the agent; while the agent gloss started works, it
+    /// opens its question whether it may do something, or else asks whether to stop it. When
+    /// another agent has its iteration open, the loop asks whether to close that one, as gloss
+    /// cannot tell an agent at work from an interrupted one, and `y` does.
+    ///
     /// `q` and `Esc` ask whether to leave, the same key again leaves; any other key drops the
     /// question and does what it does. `Ctrl-C` leaves always.
     ///
@@ -767,6 +947,9 @@ impl Screen {
         }
         if self.sessions.is_some() {
             return self.handle_sessions(key);
+        }
+        if self.choosing().is_some() {
+            return self.handle_choosing(key);
         }
         if self.help {
             self.help = false;
@@ -781,10 +964,21 @@ impl Screen {
         let quitting = std::mem::take(&mut self.quitting);
         // Any key but `y` keeps the tour.
         let deleting = self.tours.take_deleting();
+        // Any key but `y` leaves the agent as it is.
+        let asked = self.agent_question.take();
         match key {
             Key::Interrupt => Outcome::Quit,
             Key::Char('y') if deleting.is_some() => {
                 deleting.map_or(Outcome::Nothing, Outcome::DeleteTour)
+            }
+            Key::Char('y') if asked == Some(AgentQuestion::Stop) => Outcome::StopAgent,
+            Key::Char('y') if asked == Some(AgentQuestion::Abandon) => {
+                Outcome::SendDialogs { abandon: true }
+            }
+            Key::Char('a') => self.agent_key(),
+            Key::Escape if self.notice.is_some() => {
+                self.notice = None;
+                Outcome::Nothing
             }
             Key::Char('q') if quitting == Some(Quit::Q) => Outcome::Quit,
             Key::Char('q') => {
@@ -1237,6 +1431,26 @@ impl Screen {
     /// Returns the open window of a dialog.
     pub fn modal(&self) -> Option<&Modal> {
         self.compose.modal()
+    }
+
+    /// Returns the shown lines the message of the open window is about; `None` when it is about
+    /// no lines, or they are not among the shown ones.
+    pub fn modal_lines(&self) -> Option<RangeInclusive<usize>> {
+        let modal = self.modal()?;
+        let target = match (modal.about(), self.modal_dialog()) {
+            (Some(_), _) => modal.about_lines()?.clone(),
+            (None, Some(dialog)) => self.place(dialog)?,
+            (None, None) => modal.target().clone(),
+        };
+        let shown = match self.selected_edit() {
+            Some(row) => &row.file?.path,
+            None => &self.selected_file()?.path,
+        };
+        if target.file != *shown {
+            return None;
+        }
+
+        self.locate(&target)
     }
 
     /// Returns what the dialog of the open window holds, oldest first: its messages and the

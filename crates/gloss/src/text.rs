@@ -20,6 +20,10 @@ use crate::path::RelPath;
 use crate::release::Version;
 use crate::tour::{Refused, Why};
 
+/// Is how many characters of a person's request a dialog shows: a log pasted into it must not
+/// bury the dialog.
+const REQUEST: usize = 4000;
+
 /// Is a command of the agent, as its messages name it.
 #[derive(Clone, Copy)]
 pub enum AgentCommand {
@@ -169,11 +173,27 @@ pub fn unreadable_paths(paths: &[&Unreadable], ignore_file: &Path) -> String {
     )
 }
 
-/// Returns how the agent works with gloss: what it records, the dialogs and the tours. The
+/// Returns what an agent that gloss started itself has to know first: what the conversation is
+/// for and who reads it.
+fn service_conversation() -> &'static str {
+    "This is a service conversation: gloss, the review tool of this project, started you to \
+     answer the reviewer's dialogs. Nobody reads this chat. The reviewer sees only your answers \
+     in the dialogs and your changes in the code, so say everything there, questions to the \
+     reviewer too.\n\
+     You start with no memory of the work under review: other conversations wrote it. Read the \
+     dialog and the code before you judge either; when the history does not say why something \
+     was done, say so instead of guessing.\n\
+     Do what the dialogs ask and nothing else. Answer every dialog that waits, then stop.\n\n"
+}
+
+/// Returns how the agent works with gloss: what it records, the dialogs and the tours; before
+/// it, in a conversation gloss started itself, a `service` one, what that conversation is. The
 /// agent reads it at the start of its session and whenever its context starts anew.
-pub fn instructions() -> String {
+pub fn instructions(service: bool) -> String {
+    let first = if service { service_conversation() } else { "" };
+
     format!(
-        "gloss records your work in this project for a reviewer: each of your turns becomes an \
+        "{first}gloss records your work in this project for a reviewer: each of your turns becomes an \
      iteration they read as a diff. Edit files with your editing tools, not through the shell: \
      an edit through the shell is seen only when your turn ends.\n\
      \n\
@@ -207,20 +227,113 @@ pub fn instructions() -> String {
     )
 }
 
-/// Returns the message to the agent that the dialogs `dialogs` wait for its answer.
-pub fn pending_dialogs(dialogs: &[DialogId]) -> String {
+/// Returns what gloss says to the agent it started, so that it answers `dialogs`.
+pub fn answer_dialogs(dialogs: &[DialogId]) -> String {
     let list: Vec<String> = dialogs.iter().map(ToString::to_string).collect();
-    let noun = if dialogs.len() == 1 {
+
+    format!(
+        "Answer the reviewer's dialogs that wait for you: {}.",
+        list.join(", ")
+    )
+}
+
+/// Returns that `count` dialogs wait, as "1 dialog waits".
+pub fn dialogs_wait(count: usize) -> String {
+    let noun = if count == 1 {
         "dialog waits"
     } else {
         "dialogs wait"
     };
 
+    format!("{count} {noun}")
+}
+
+/// Returns the notice that there is nothing to send to the agent.
+pub fn no_dialogs_to_send() -> String {
+    "No dialog waits for the agent: write a message first.".to_owned()
+}
+
+/// Returns the notice that the agent ended its turn with `waiting` dialogs still not answered;
+/// `said` is its last words, which may say why.
+pub fn agent_left_dialogs(waiting: usize, said: &str) -> String {
+    /// Is how many characters of the last words are shown.
+    const WORDS: usize = 300;
+    let said = said.trim();
+    let mut notice = format!("The agent stopped; {} still.", dialogs_wait(waiting));
+    if !said.is_empty() {
+        notice.push_str(" It said: ");
+        notice.extend(said.chars().take(WORDS));
+        if said.chars().count() > WORDS {
+            notice.push('…');
+        }
+    }
+
+    notice
+}
+
+/// Returns the notice that the conversation with the agent broke off with `error`; empty when
+/// the agent did not say why.
+pub fn agent_lost(error: &str) -> String {
+    let error = error.trim();
+    if error.is_empty() {
+        return "The agent's program ended without a word.".to_owned();
+    }
+
+    format!("The agent failed: {error}")
+}
+
+/// Returns the notice that `program`, which gloss talks to the agent through, is not installed,
+/// with how to install its npm `package` and where the rest of it is told.
+pub fn adapter_missing(program: &str, package: &str) -> String {
     format!(
-        "gloss: {} {noun} for your answer: {}. Each is the reviewer's talk about lines of \
+        "To send dialogs, gloss needs {program}. Install it: npm install -g {package} — more at \
+         https://github.com/tereonn/Gloss#sending-dialogs-from-the-review"
+    )
+}
+
+/// Returns the notice that the program of the agent did not start.
+pub fn agent_not_started(error: &io::Error) -> String {
+    format!("The agent did not start: {error}")
+}
+
+/// Returns how the question about a tool call the agent did not name is titled, by the `kind`
+/// the agent gave it.
+pub fn unnamed_call(kind: Option<&str>) -> String {
+    match kind {
+        Some(kind) => format!("a tool ({kind})"),
+        None => "a tool".to_owned(),
+    }
+}
+
+/// Returns the warning that the agent asks to allow something and does not say what.
+pub fn undescribed_call() -> String {
+    "The agent did not say what the tool is about to do.".to_owned()
+}
+
+/// Returns the notice that the iteration an agent left open could not be closed.
+pub fn iteration_left_open(error: &io::Error) -> String {
+    format!("The iteration the agent left open could not be closed: {error}")
+}
+
+/// Returns that the agent speaks version `theirs` of the protocol and gloss `ours`.
+pub fn other_protocol(theirs: &str, ours: u64) -> String {
+    format!("it speaks version {theirs} of the protocol, gloss speaks {ours}")
+}
+
+/// Returns that the agent broke the protocol: it opened a conversation and did not name it.
+pub fn conversation_without_id() -> String {
+    "it opened a conversation without an id".to_owned()
+}
+
+/// Returns the message to the agent that the dialogs `dialogs` wait for its answer.
+pub fn pending_dialogs(dialogs: &[DialogId]) -> String {
+    let list: Vec<String> = dialogs.iter().map(ToString::to_string).collect();
+
+    format!(
+        "gloss: {} for your answer: {}. Each is the reviewer's talk about lines of \
          your work. Read one with {}. Before changing code for one, take it with {}, one at a \
          time; answer with {}.",
-        dialogs.len(),
+        dialogs_wait(dialogs.len()),
         list.join(", "),
         show_command("<id>"),
         take_command("<id>"),
@@ -237,8 +350,9 @@ pub fn dialog_shown(
     now: Option<&Followed>,
     numbers: &HashMap<IterationId, usize>,
     diffs: &[Option<String>],
+    requests: &[String],
 ) -> String {
-    dialog_text(dialog, code, now, numbers, diffs, false)
+    dialog_text(dialog, code, now, numbers, diffs, requests, false)
 }
 
 /// Returns the report that `dialog` is taken, then the dialog as the agent reads it, with how
@@ -251,18 +365,20 @@ pub fn dialog_taken(
     now: Option<&Followed>,
     numbers: &HashMap<IterationId, usize>,
     diffs: &[Option<String>],
+    requests: &[String],
 ) -> String {
     format!(
         "gloss: you took dialog {}. What you change until you answer it is recorded for it; \
          take no other dialog before that.\n\n{}",
         dialog.data.id,
-        dialog_text(dialog, code, now, numbers, diffs, true)
+        dialog_text(dialog, code, now, numbers, diffs, requests, true)
     )
 }
 
 /// Returns `dialog` as the agent reads it: where it points and where those lines are `now`,
-/// the lines `code` with their hunk around as git writes a diff, then what was said and done,
-/// oldest first, and last what to do, as `taken` or not.
+/// the lines `code` with their hunk around as git writes a diff, the `requests` of the person
+/// those lines were written for, then what was said and done, oldest first, and last what to
+/// do, as `taken` or not.
 ///
 /// An edit of the agent is told in brief, by the number of its iteration in `numbers` and its
 /// files. Where the reviewer wrote about a file of an edit or lines of it, its diff from
@@ -275,6 +391,7 @@ fn dialog_text(
     now: Option<&Followed>,
     numbers: &HashMap<IterationId, usize>,
     diffs: &[Option<String>],
+    requests: &[String],
     taken: bool,
 ) -> String {
     let data = &dialog.data;
@@ -314,6 +431,24 @@ fn dialog_text(
             );
         }
         None => shown.push_str("(the lines are not found in the history)\n"),
+    }
+    if !requests.is_empty() {
+        // Quoted, so that it is read as what was asked then, not as what to do now.
+        shown.push_str("\nWhat the person asked the agent for there:\n");
+        for (index, request) in requests.iter().enumerate() {
+            if index > 0 {
+                shown.push('\n');
+            }
+            let request = request.trim();
+            let start: String = request.chars().take(REQUEST).collect();
+            for line in start.lines() {
+                let _ = writeln!(shown, "> {line}");
+            }
+            let left = request.chars().count().saturating_sub(REQUEST);
+            if left > 0 {
+                let _ = writeln!(shown, "(cut here: {left} more characters)");
+            }
+        }
     }
 
     let edit_brief = |edit: &AgentEdit| {

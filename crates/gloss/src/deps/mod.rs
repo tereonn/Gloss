@@ -8,6 +8,7 @@ pub mod scope;
 pub mod stdio;
 pub mod storage;
 pub mod terminal;
+mod tints;
 pub mod tui;
 
 use self::clock::SystemClock;

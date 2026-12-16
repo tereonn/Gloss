@@ -5,9 +5,9 @@
 //! of the grammars come down to a few kinds.
 
 use std::sync::OnceLock;
+use std::vec;
 
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
-use syntect::util::LinesWithEndings;
 
 use crate::path::RelPath;
 
@@ -26,13 +26,13 @@ pub enum Kind {
     Comment,
 }
 
-/// Is a piece of a line of code.
-#[derive(Clone, Debug)]
+/// Is a piece of a line of code; each starts where the one before it ends.
+#[derive(Clone, Copy, Debug)]
 pub struct Piece {
     /// Is its kind; `None` for code of no kind gloss tells apart.
     pub kind: Option<Kind>,
-    /// Is its text, with the line break when the piece ends the line.
-    pub text: String,
+    /// Is how many bytes of the line it takes, the line break with them when it ends the line.
+    pub len: usize,
 }
 
 /// Is the scopes of the grammars and the kind of each, the more precise ones first: a scope
@@ -54,53 +54,74 @@ const KINDS: [(&str, Option<Kind>); 13] = [
     ("support.type", Some(Kind::Type)),
 ];
 
-/// Returns the lines of `text` of the file at `path` split into pieces, a line each in the
-/// order of the text; none when the language of the file is not known.
-///
-/// The whole text is read at once: a line inside a comment or a string of several lines is of
-/// that kind.
-pub fn lines(path: &RelPath, text: &str) -> Vec<Vec<Piece>> {
-    let syntaxes = syntaxes();
-    let extension = path.extension();
-    let first = text.lines().next().unwrap_or_default();
-    let Some(syntax) = extension
-        .and_then(|extension| syntaxes.find_syntax_by_extension(extension))
-        .or_else(|| syntaxes.find_syntax_by_first_line(first))
-    else {
-        return Vec::new();
-    };
+/// Is how many bytes a line may have to be split, a few microseconds each: a longer one is of a
+/// file made by a program, with all of it on one line.
+const LONG: usize = 5_000;
 
-    let kinds = kinds();
-    let mut state = ParseState::new(syntax);
-    let mut stack = ScopeStack::new();
-    let mut lines = Vec::new();
-    for line in LinesWithEndings::from(text) {
-        // A grammar that fails is no reason to show the file otherwise: it goes without colours.
-        let Ok(operations) = state.parse_line(line, syntaxes) else {
-            return Vec::new();
-        };
+/// Is the lines of a file being split into pieces, one at a time from the first one: a line
+/// inside a comment or a string of several lines is of that kind, which only the lines above
+/// it tell. It is slow: some tens of microseconds a line.
+pub struct Reader {
+    /// Is the lines not split yet.
+    lines: vec::IntoIter<String>,
+    /// Is what the grammar keeps from the lines above.
+    state: ParseState,
+    /// Is the scopes the next line starts in.
+    stack: ScopeStack,
+}
+
+impl Reader {
+    /// Returns `lines` of the file at `path`, with their line breaks, to be split; `None` when
+    /// the language of the file is not known.
+    pub fn new(path: &RelPath, lines: Vec<String>) -> Option<Reader> {
+        let syntaxes = syntaxes();
+        let first = lines.first().map_or("", |line| line.trim_end());
+        let syntax = path
+            .extension()
+            .and_then(|extension| syntaxes.find_syntax_by_extension(extension))
+            .or_else(|| syntaxes.find_syntax_by_first_line(first))?;
+
+        Some(Reader {
+            lines: lines.into_iter(),
+            state: ParseState::new(syntax),
+            stack: ScopeStack::new(),
+        })
+    }
+}
+
+/// Gives the pieces of the next line; nothing after the last one, or once the grammar fails: the
+/// rest of the file goes without colours then. A line over [`LONG`] has no pieces, and those
+/// under it are split as if it were not there.
+impl Iterator for Reader {
+    type Item = Vec<Piece>;
+
+    fn next(&mut self) -> Option<Vec<Piece>> {
+        let line = self.lines.next()?;
+        if line.len() > LONG {
+            return Some(Vec::new());
+        }
+
+        let operations = self.state.parse_line(&line, syntaxes()).ok()?;
         let mut pieces = Vec::new();
         let mut start = 0;
         for (at, operation) in operations {
             if at > start {
-                pieces.push(piece(&line[start..at], &stack, kinds));
+                pieces.push(piece(at - start, &self.stack));
                 start = at;
             }
-            if stack.apply(&operation).is_err() {
-                return Vec::new();
-            }
+            self.stack.apply(&operation).ok()?;
         }
         if start < line.len() {
-            pieces.push(piece(&line[start..], &stack, kinds));
+            pieces.push(piece(line.len() - start, &self.stack));
         }
-        lines.push(pieces);
-    }
 
-    lines
+        Some(pieces)
+    }
 }
 
-/// Returns `text` as a piece of the kind of the innermost scope of `stack` that has one.
-fn piece(text: &str, stack: &ScopeStack, kinds: &[(Scope, Option<Kind>)]) -> Piece {
+/// Returns a piece `len` bytes long of the kind of the innermost scope of `stack` that has one.
+fn piece(len: usize, stack: &ScopeStack) -> Piece {
+    let kinds = kinds();
     let kind = stack
         .as_slice()
         .iter()
@@ -113,10 +134,7 @@ fn piece(text: &str, stack: &ScopeStack, kinds: &[(Scope, Option<Kind>)]) -> Pie
         })
         .flatten();
 
-    Piece {
-        kind,
-        text: text.to_owned(),
-    }
+    Piece { kind, len }
 }
 
 /// Returns the grammars built in, read once.
