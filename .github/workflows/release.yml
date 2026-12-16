@@ -7,7 +7,8 @@
 # "Contents: Read and write" on that repository. It needs at least one commit (a README),
 # since the release creates the tag there.
 #
-# The tag must be the version of the crate with `v` in front, or nothing is built.
+# The tag must be the version of the crate with `v` in front, and CHANGELOG.md must have a
+# section of that version, the text of the release; or nothing is built.
 name: Release
 
 on:
@@ -39,11 +40,20 @@ jobs:
             exit 1
           fi
 
+      - name: Take the release notes from the changelog
+        run: |
+          awk -v heading="## ${TAG#v}" \
+            '$0 == heading { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section \"## ${TAG#v}\""
+            exit 1
+          fi
+
       - name: Create the release, unless it is there already
         run: |
           gh release view "$TAG" --repo "$RELEASE_REPO" >/dev/null 2>&1 \
             || gh release create "$TAG" --repo "$RELEASE_REPO" --title "gloss $TAG" \
-                 --notes "gloss $TAG: archives for Linux, Windows and macOS, with SHA-256 sums."
+                 --notes-file notes.md
 
   build:
     name: Build for ${{ matrix.target }}
