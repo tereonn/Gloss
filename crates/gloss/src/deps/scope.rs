@@ -6,12 +6,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::agent;
 use crate::path::RelPath;
 use crate::project;
 use crate::record::{FileKind, Metadata, Snapshot};
+use crate::rules::Rules;
 
 /// Is the directory of git: the repository, not a file of the project.
 const GIT_DIR: &str = ".git";
@@ -47,9 +47,9 @@ pub trait Scope {
     ///
     /// Those are the files git does not ignore: `.gitignore` in the tree and above it up to the
     /// repository root, `.git/info/exclude`, the global gitignore of the user. On top of them
-    /// come the rules of `ignore_file`, in the syntax of `.gitignore` with paths from `root`; a
-    /// missing file has no rules. They only add: a rule of git cannot bring back what they leave
-    /// out. `.git`, the names of [`project::service_names`] and the files of
+    /// come the [`Rules`] of `ignore_file`; a missing file has no rules. They only add: a rule of
+    /// git cannot bring back what they leave out. `.git`, the names of
+    /// [`project::service_names`] and the files of
     /// [`agent::private_files`] are always left out. Links are not followed; directories and
     /// special files (pipes, sockets, devices) are not listed. A path that cannot be read is
     /// not a failure: it is listed apart.
@@ -72,14 +72,18 @@ impl Scope for GitScope {
             .chain(agent::private_files())
             .map(|path| root.join(path))
             .collect();
-        let extra_rules = extra_rules(root, ignore_file)?;
+        let extra_rules = extra_rules(ignore_file)?;
+        let walked_root = root.to_path_buf();
         let walker = WalkBuilder::new(root)
             .hidden(false)
             .require_git(false)
             .filter_entry(move |entry| {
                 let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-                !skipped.iter().any(|path| entry.path() == path)
-                    && !extra_rules.matched(entry.path(), is_dir).is_ignore()
+                let left_out = entry
+                    .path()
+                    .strip_prefix(&walked_root)
+                    .is_ok_and(|path| extra_rules.ignores(path, is_dir));
+                !skipped.iter().any(|path| entry.path() == path) && !left_out
             })
             .build();
 
@@ -173,22 +177,20 @@ fn error_path(error: &ignore::Error) -> Option<&Path> {
     }
 }
 
-/// Returns the rules of `file`, in the syntax of `.gitignore` with paths from `root`; no rules
-/// when there is no file.
+/// Returns the rules of `file`; no rules when there is no file.
 ///
 /// # Errors
 ///
-/// Returns the error of a file that could not be read or has a rule that is not valid.
-fn extra_rules(root: &Path, file: Option<&Path>) -> io::Result<Gitignore> {
-    let mut builder = GitignoreBuilder::new(root);
+/// Returns the error of a file that could not be read or has a rule that is not valid, with the
+/// path of the file.
+fn extra_rules(file: Option<&Path>) -> io::Result<Rules> {
+    let Some(file) = file.filter(|file| file.is_file()) else {
+        return Rules::parse("");
+    };
 
-    if let Some(file) = file.filter(|file| file.is_file())
-        && let Some(error) = builder.add(file)
-    {
-        return Err(io::Error::other(error));
-    }
-
-    builder.build().map_err(io::Error::other)
+    fs::read_to_string(file)
+        .and_then(|text| Rules::parse(&text))
+        .map_err(|error| io::Error::other(format!("{}: {error}", file.display())))
 }
 
 /// Returns whether the file of `metadata` may be run: on Unix, when anyone may run it.

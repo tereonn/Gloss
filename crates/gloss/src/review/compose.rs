@@ -61,9 +61,16 @@ pub struct Modal {
     input: String,
     /// Is the message being edited; `None` while a new one is written.
     editing: Option<Editing>,
+    /// Is how many rows the messages are scrolled up from their end, where the newest are.
+    scroll: usize,
 }
 
 impl Modal {
+    /// Returns how many rows the messages are scrolled up from their end.
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
     /// Returns the message being edited; `None` while a new one is written.
     pub fn editing(&self) -> Option<MessageId> {
         self.editing.as_ref().map(|editing| editing.message.id)
@@ -165,6 +172,7 @@ impl Compose {
             about,
             input: String::new(),
             editing: None,
+            scroll: 0,
         };
         modal.input = self.drafts.remove(&modal.draft()).unwrap_or_default();
 
@@ -174,6 +182,25 @@ impl Compose {
     /// Returns the open window.
     pub fn modal(&self) -> Option<&Modal> {
         self.modal.as_ref()
+    }
+
+    /// Scrolls the messages of the window by `rows`, to the older ones when `up`.
+    pub fn scroll(&mut self, rows: usize, up: bool) {
+        if let Some(modal) = self.modal.as_mut() {
+            modal.scroll = if up {
+                modal.scroll.saturating_add(rows)
+            } else {
+                modal.scroll.saturating_sub(rows)
+            };
+        }
+    }
+
+    /// Keeps the messages of the window from being scrolled further than `most` rows, where the
+    /// first of them is in sight.
+    pub fn limit_scroll(&mut self, most: usize) {
+        if let Some(modal) = self.modal.as_mut() {
+            modal.scroll = modal.scroll.min(most);
+        }
     }
 
     /// Adds `c` to the message being written; `\n` breaks the line.

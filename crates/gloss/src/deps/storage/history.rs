@@ -13,8 +13,8 @@ use crate::target::Target;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IterationId(pub(super) i64);
 
-/// Is the iterations from `first` to `last`, both in, whose changes make one diff: from the
-/// state before `first` to the state at the end of `last`. One iteration is a span whose
+/// Is the iterations from `first` to `last`, both in, whose changes make one diff: of each file
+/// from before its first change in their turns to its last one. One iteration is a span whose
 /// first is its last.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -333,6 +333,16 @@ pub struct Footprint {
     pub ignored: usize,
     /// Is how many bytes the database takes.
     pub bytes: u64,
+}
+
+/// Is what the history keeps of one path, in all its iterations.
+pub struct Kept {
+    /// Is the path.
+    pub path: RelPath,
+    /// Is how many bytes the contents of the file take.
+    pub bytes: u64,
+    /// Is how many dialogs are on it, in every session.
+    pub dialogs: usize,
 }
 
 /// Is the new snapshot of a file whose content did not change.

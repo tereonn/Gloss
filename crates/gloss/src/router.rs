@@ -10,7 +10,7 @@ use crate::release::{ReleaseError, Version};
 use crate::remove::{self, RemoveError};
 use crate::text::to_agent::{self, AgentCommand};
 use crate::tour::{self, TourError};
-use crate::{hook, review, text, update};
+use crate::{hook, manager, review, text, update};
 
 /// Calls the handler of `command` with the implementations of `deps`, prints its result and
 /// returns the exit code.
@@ -68,6 +68,14 @@ fn run(command: Command, deps: &Deps) -> Result<Option<String>, String> {
             )
             .map_err(|error| text::review_failed(&error))?;
             return Ok(None);
+        }
+        Command::Manager => {
+            let deleted = manager::run(&deps.fs, &deps.terminal, &deps.storage, &deps.scope)
+                .map_err(|error| text::manager_failed(&error))?;
+            let Some(deleted) = deleted else {
+                return Ok(None);
+            };
+            text::forgotten(deleted.files, &deleted.shrunk)
         }
         Command::Update => {
             let updated = update::run(&deps.fs, &deps.programs, &deps.stdio)

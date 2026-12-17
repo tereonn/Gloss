@@ -26,9 +26,9 @@ use crate::target::Target;
 /// Is how many lines `Ctrl-U` and `Ctrl-D` move the cursor.
 const PAGE: usize = 20;
 
-/// Is how many rows `Ctrl-U` and `Ctrl-D` scroll the question of the agent: less than its
-/// window has in a common terminal, so that no row is passed over.
-const QUESTION_PAGE: usize = 5;
+/// Is how many rows `Ctrl-U` and `Ctrl-D` scroll a window, the question of the agent or the
+/// messages of a dialog: less than it shows in a common terminal, so that no row is passed over.
+const WINDOW_PAGE: usize = 5;
 
 /// Is what the column of messages shows; the lines follow it.
 pub enum Panel {
@@ -59,6 +59,10 @@ pub enum Key {
     Up,
     /// Is the down arrow.
     Down,
+    /// Is the left arrow.
+    Left,
+    /// Is the right arrow.
+    Right,
     /// Is a character with `Ctrl`, but `Ctrl-C`.
     Ctrl(char),
     /// Is `Tab`.
@@ -149,7 +153,11 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Enter", "send"),
             ("Shift-Enter", "new line"),
-            ("↑", "edit your message"),
+            ("↑ ↓ Ctrl-U Ctrl-D", "scroll the messages"),
+            (
+                "Tab / Shift-Tab",
+                "edit an earlier / later message of yours",
+            ),
             ("Esc", "close; the draft stays"),
         ],
     ),
@@ -170,7 +178,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
 
 /// Returns `key` as a command: a character typed on the Russian layout is the Latin one of
 /// the same key.
-fn command(key: Key) -> Key {
+pub fn command(key: Key) -> Key {
     match key {
         Key::Char(c) => Key::Char(latin(c)),
         Key::Ctrl(c) => Key::Ctrl(latin(c)),
@@ -524,10 +532,12 @@ impl Screen {
         self.question_scroll
     }
 
-    /// Keeps the question of the agent from being scrolled further than `most` rows, where its
-    /// end is in sight: how many rows it takes is known once it is drawn.
-    pub fn limit_question_scroll(&mut self, most: usize) {
+    /// Keeps the open window, the question of the agent or a dialog, from being scrolled further
+    /// than `most` rows, where nothing more is out of sight: how many rows it takes is known once
+    /// it is drawn.
+    pub fn limit_scroll(&mut self, most: usize) {
         self.question_scroll = self.question_scroll.min(most);
+        self.compose.limit_scroll(most);
     }
 
     /// Returns the question that stands.
@@ -591,9 +601,9 @@ impl Screen {
                 self.choosing = None;
                 return Outcome::AnswerAgent(selected);
             }
-            Key::Ctrl('d') => self.question_scroll += QUESTION_PAGE,
+            Key::Ctrl('d') => self.question_scroll += WINDOW_PAGE,
             Key::Ctrl('u') => {
-                self.question_scroll = self.question_scroll.saturating_sub(QUESTION_PAGE);
+                self.question_scroll = self.question_scroll.saturating_sub(WINDOW_PAGE);
             }
             Key::Escape => self.choosing = None,
             _ => {}
@@ -934,14 +944,19 @@ impl Screen {
 
     /// Applies `key` in the column of messages.
     ///
-    /// In the list of dialogs `Enter` opens the window of the selected one, `x` closes it or
-    /// opens it again, `r` shows the closed ones or hides them, and `t` shows the edits of the
-    /// selected one instead, with the lines of the selected edit alone. In the edits `Enter`
-    /// opens the window of their dialog, and the message is about the file of the selected
-    /// edit. In the tours `Enter` goes into the selected one, and `d` asks whether to delete it.
+    /// In the list of dialogs `Enter` goes to the lines of the selected one and opens its window,
+    /// `x` closes it or opens it again, `r` shows the closed ones or hides them, and `t` shows
+    /// the edits of the selected one instead, with the lines of the selected edit alone. In the
+    /// edits `Enter` opens the window of their dialog, and the message is about the file of the
+    /// selected edit. In the tours `Enter` goes into the selected one, and `d` asks whether to
+    /// delete it.
     fn handle_messages(&mut self, key: Key) -> Outcome {
         match (&self.panel, key) {
-            (Panel::Dialogs, Key::Enter) => self.open_selected_dialog(),
+            (Panel::Dialogs, Key::Enter) => {
+                self.open_selected_dialog();
+                // The window shows the lines of the dialog out of those of the selected file.
+                return self.show_selected_dialog();
+            }
             (Panel::Dialogs, Key::Char('x')) => return self.switch_state(),
             (Panel::Dialogs, Key::Char('r')) => self.dialogs.switch_closed(),
             (Panel::Dialogs, Key::Char('t')) => return self.open_edits(),
@@ -1074,9 +1089,10 @@ impl Screen {
     }
 
     /// Applies `key` to the open window: `Enter` sends the message and closes the window,
-    /// `Shift-Enter` breaks the line, `Esc` closes the window and keeps what is written. `↑`
-    /// and `↓` put a message the reviewer can still change into the input, and `Enter` saves
-    /// it; emptied, it is deleted after `y` to the question, any other key goes back.
+    /// `Shift-Enter` breaks the line, `Esc` closes the window and keeps what is written. The
+    /// arrows scroll the messages by a row, `Ctrl-U` and `Ctrl-D` by more. `Tab` and `Shift-Tab`
+    /// put a message the reviewer can still change into the input, and `Enter` saves it;
+    /// emptied, it is deleted after `y` to the question, any other key goes back.
     fn handle_modal(&mut self, key: Key) -> Outcome {
         if self.modal().and_then(Modal::confirming).is_some() {
             return match key {
@@ -1096,9 +1112,17 @@ impl Screen {
             Key::NewLine => self.compose.type_char('\n'),
             Key::Backspace => self.compose.erase(),
             Key::Char(c) => self.compose.type_char(c),
-            Key::Up => self.compose.pick(&self.modal_editable(), true),
-            Key::Down => self.compose.pick(&self.modal_editable(), false),
-            Key::Ctrl(_) | Key::NextColumn | Key::PreviousColumn => {}
+            Key::Up => self.compose.scroll(1, true),
+            Key::Down => self.compose.scroll(1, false),
+            Key::Ctrl(c) => match latin(c) {
+                'u' => self.compose.scroll(WINDOW_PAGE, true),
+                'd' => self.compose.scroll(WINDOW_PAGE, false),
+                _ => {}
+            },
+            Key::NextColumn => self.compose.pick(&self.modal_editable(), true),
+            Key::PreviousColumn => self.compose.pick(&self.modal_editable(), false),
+            // The message is written at its end only.
+            Key::Left | Key::Right => {}
         }
 
         Outcome::Nothing

@@ -52,6 +52,21 @@ impl RelPath {
         }
     }
 
+    /// Returns the directory the path lies in; `None` for a path in the root.
+    pub fn parent(&self) -> Option<RelPath> {
+        let end = self.0.iter().rposition(|byte| *byte == b'/')?;
+
+        Some(RelPath(self.0[..end].to_vec()))
+    }
+
+    /// Returns the directories the path lies in, the one in the root first.
+    pub fn dirs(&self) -> Vec<RelPath> {
+        let ends = self.0.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+
+        ends.map(|(end, _)| RelPath(self.0[..end].to_vec()))
+            .collect()
+    }
+
     /// Returns whether the path is `dir` itself or lies under it.
     pub fn is_under(&self, dir: &RelPath) -> bool {
         self.0

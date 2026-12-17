@@ -1,6 +1,6 @@
 [package]
 name = "gloss"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Code review for AI coding agents, in the terminal"
 license = "MIT"

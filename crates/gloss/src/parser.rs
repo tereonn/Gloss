@@ -11,6 +11,8 @@ pub enum Command {
     Init { agent: Option<Agent>, yes: bool },
     /// Is the review in the terminal.
     Review,
+    /// Is choosing in the terminal which files gloss follows.
+    Manager,
     /// Is disconnecting gloss from the project: `--yes` and `--forced` as given; `forced`
     /// includes `yes`.
     Remove { yes: bool, forced: bool },
@@ -61,6 +63,7 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
         },
         // `gloss` alone is the review.
         Some(Subcommand::Review) | None => Command::Review,
+        Some(Subcommand::Manager) => Command::Manager,
         Some(Subcommand::Remove(args)) => Command::Remove {
             yes: args.yes || args.forced,
             forced: args.forced,
@@ -99,6 +102,8 @@ enum Subcommand {
     Init(InitArgs),
     /// Review the agent's work in the terminal; the same as `gloss` alone.
     Review,
+    /// Choose which files gloss follows, and delete files from its history.
+    Manager,
     /// Disconnect gloss: remove its hooks and its directory with the whole history.
     /// Run in the project root.
     Remove(RemoveArgs),

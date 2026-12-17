@@ -50,10 +50,10 @@ pub fn run(
                 Event::Prompt(text) => {
                     // The prompt of a service conversation is gloss's, not the person's.
                     let text = (!service).then_some(text.as_str());
-                    prompt(storage, clock, &project, text)
+                    prompt(fs, storage, scope, clock, &project, text)
                 }
                 Event::Stop => stop(fs, storage, scope, clock, &project),
-                Event::Edit(paths) => edit(storage, &project, &cwd, &paths),
+                Event::Edit(paths) => edit(fs, storage, scope, clock, &project, &cwd, &paths),
                 Event::Other(_) => Ok(None),
             };
             (name, handled)
@@ -79,17 +79,18 @@ pub fn run(
 ///
 /// # Errors
 ///
-/// Returns the error of the database.
+/// Returns what [`enter_turn`] returns, or the error of the database.
 fn prompt(
+    fs: &impl Fs,
     storage: &impl Storage,
+    scope: &impl Scope,
     clock: &impl Clock,
     project: &Project,
     text: Option<&str>,
 ) -> io::Result<Option<Answer>> {
-    let database = project.database();
-    storage.add_prompt(&database, text, clock.now_ns())?;
+    enter_turn(fs, storage, scope, clock, project, text)?;
 
-    let pending = storage.pending_dialogs(&database)?;
+    let pending = storage.pending_dialogs(&project.database())?;
     if pending.is_empty() {
         return Ok(None);
     }
@@ -97,24 +98,67 @@ fn prompt(
     Ok(Some(Answer::Context(to_agent::pending_dialogs(&pending))))
 }
 
+/// Opens an iteration of `project` when there is none, and adds the prompt `text` of the person,
+/// if there is one, to the open one.
+///
+/// What changed since the last iteration was closed is not the agent's: the person switched a
+/// branch or edited files while it stood. The project is reconciled before the agent starts,
+/// and those changes are recorded as made outside the turns.
+///
+/// # Errors
+///
+/// Returns the error of the database; nothing is written then. Returns the error of the
+/// reconciliation when the iteration was opened without it: the turn is recorded all the same,
+/// with the changes made before it.
+fn enter_turn(
+    fs: &impl Fs,
+    storage: &impl Storage,
+    scope: &impl Scope,
+    clock: &impl Clock,
+    project: &Project,
+    text: Option<&str>,
+) -> io::Result<()> {
+    let database = project.database();
+    // The iteration is dated before the walk: a file changed during it is not earlier.
+    let now = clock.now_ns();
+
+    let mut failed = None;
+    let mut outside = Vec::new();
+    if storage.open_iteration(&database)?.is_none() {
+        // Paths the walk cannot read keep their last state; the stop of the turn reports them.
+        match reconcile::project(fs, storage, scope, project, now) {
+            Ok(found) => outside = found.changes,
+            Err(error) => failed = Some(error),
+        }
+    }
+    storage.add_prompt(&database, text, now, outside)?;
+
+    failed.map_or(Ok(()), Err)
+}
+
 /// Refuses the edit of `paths`, given from `cwd`, when one of them is a file of a dialog that
 /// waits for the agent and no dialog is taken: the change would be recorded for no dialog.
 /// Says nothing otherwise, and the edit goes on.
 ///
+/// An agent that edits the project with no iteration open works without a prompt, or after
+/// another session ended the turn: an iteration is opened for it, or its work would be taken
+/// for changes made outside the turns.
+///
 /// # Errors
 ///
-/// Returns the error of the database.
+/// Returns what [`enter_turn`] returns, or the error of the database.
 fn edit(
+    fs: &impl Fs,
     storage: &impl Storage,
+    scope: &impl Scope,
+    clock: &impl Clock,
     project: &Project,
     cwd: &Path,
     paths: &[PathBuf],
 ) -> io::Result<Option<Answer>> {
     let database = project.database();
-    let taken = storage
-        .open_iteration(&database)?
-        .and_then(|iteration| iteration.taken);
-    if taken.is_some() {
+    let open = storage.open_iteration(&database)?;
+    if open.as_ref().is_some_and(|open| open.taken.is_some()) {
         return Ok(None);
     }
 
@@ -123,6 +167,9 @@ fn edit(
         .iter()
         .filter_map(|path| RelPath::from_abs(project.root(), &cwd.join(path)).ok())
         .collect();
+    if open.is_none() && !edited.is_empty() {
+        enter_turn(fs, storage, scope, clock, project, None)?;
+    }
     let touched = pending_files_among(storage, &database, &edited)?;
     if touched.is_empty() {
         return Ok(None);

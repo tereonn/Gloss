@@ -155,7 +155,7 @@ fn review<P: Programs>(
         screen.set_later(news.later(fs, clock));
         loader.colour(&mut screen);
         let hidden = tui.draw(&screen)?;
-        screen.limit_question_scroll(hidden);
+        screen.limit_scroll(hidden);
 
         let mut wait = refresh_at.saturating_duration_since(Instant::now());
         if loader.colours_come() {

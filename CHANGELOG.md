@@ -3,6 +3,26 @@
 <!-- The section of a version is the text of its GitHub release: the heading is the version
 alone, and a paragraph or a list item takes one line, since GitHub breaks lines there. -->
 
+## 0.4.0
+
+The history of 0.3 is read as it is: there is nothing to do before you update from it.
+
+### New
+
+- `gloss manager` shows the files of the project as a tree, with how much the history keeps of each. `Space` leaves a file or a directory out, or brings it back; the rules are kept in `.gloss/glossignore`. `d` deletes the whole history of a file or a directory, after a warning, shows how far it is, and the database gets smaller. See [the README](https://github.com/tereonn/Gloss#choosing-which-files-gloss-follows).
+- The messages of a dialog scroll in its window: `↑` and `↓` by a row, `Ctrl-U` and `Ctrl-D` by more.
+
+### Changed
+
+- In the window of a dialog `Tab` and `Shift-Tab` pick a message of yours to edit; before it was `↑` and `↓`.
+- The agent makes a tour only when you ask for one or agree to one it offered, not for every question about the code.
+
+### Fixed
+
+- What changed while the agent was not working, such as a switch of the git branch, no longer gets into the diff of its next turn.
+- The window of a dialog opened from the list of dialogs shows the lines of code the dialog is about.
+- The list of iterations keeps its columns aligned, also when there are more than 999.
+
 ## 0.3.1
 
 ### Fixed

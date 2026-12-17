@@ -19,7 +19,7 @@ Works with [Claude Code](https://claude.com/claude-code) and
 - **Dialogs on lines.** Select lines, write what is wrong. The agent reads
   the dialog, fixes the code and replies in the thread; its edits are
   attached to the dialog.
-- **Tours.** Ask the agent how something works, and it answers with a tour:
+- **Tours.** Ask the agent for a tour of how something works, and it lays out
   stops in the code, one call leading to the next, each with a note above
   its lines.
 
@@ -85,6 +85,24 @@ cargo install --locked --git https://github.com/tereonn/Gloss gloss
 
 To disconnect gloss and delete its history, run `gloss remove` in the
 project root.
+
+### Choosing which files gloss follows
+
+gloss follows every file git does not ignore. To leave some out, run
+
+```bash
+gloss manager
+```
+
+It shows the files as a tree, with how much the history keeps of each. `Space`
+leaves a file or a directory out, or brings it back. The rules are kept in
+`.gloss/glossignore`, in the syntax of `.gitignore`, so you can write them by
+hand too.
+
+Leaving a directory out does not delete what is already recorded. `d` does: it
+deletes the whole history of the selected file or directory, with the dialogs on
+it, after a warning. That cannot be undone; the files themselves stay. Do it
+while the agent is not working.
 
 ### Sending dialogs from the review
 

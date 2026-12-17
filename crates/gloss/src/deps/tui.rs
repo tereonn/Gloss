@@ -1,9 +1,10 @@
 //! How the interface is drawn: ratatui and crossterm, the raw mode, the layout of the columns,
 //! the colours, reading the keys. How lines of code look is `code`'s, how text is cut to the
-//! width is `fit`'s.
+//! width is `fit`'s, the tree of the manager is `manage`'s.
 
 mod code;
 mod fit;
+mod manage;
 
 use std::io;
 use std::time::Duration;
@@ -25,7 +26,10 @@ use self::code::{LinesScroll, draw_lines, modal_code};
 use self::fit::{cells, end_of_path, short_name, spaced, wrapped};
 use super::tints::Tints;
 use crate::carry::Change;
-use crate::deps::storage::{self, About, Author, DialogState, DiffOf, IterationId, Message};
+use crate::deps::storage::{
+    self, About, Author, ClosedIteration, DialogState, DiffOf, IterationId, Message,
+};
+use crate::manager;
 use crate::path::RelPath;
 use crate::record::Status;
 use crate::review::edits::Edits;
@@ -96,8 +100,8 @@ impl Tui {
     }
 
     /// Draws `screen`: iterations and files on the left, the diff in the middle, the messages
-    /// on the right. Returns how many rows the open question of the agent can be scrolled by,
-    /// for [`Screen::limit_question_scroll`].
+    /// on the right. Returns how many rows the open window, of a dialog or of the agent's
+    /// question, can be scrolled by, for [`Screen::limit_scroll`].
     ///
     /// # Errors
     ///
@@ -105,11 +109,28 @@ impl Tui {
     pub fn draw(&mut self, screen: &Screen) -> io::Result<usize> {
         let lines_scroll = &mut self.lines_scroll;
         let tints = self.tints;
-        let mut question_scroll = 0;
+        let mut window_scroll = 0;
         self.terminal
-            .draw(|frame| question_scroll = draw(frame, screen, lines_scroll, tints))?;
+            .draw(|frame| window_scroll = draw(frame, screen, lines_scroll, tints))?;
 
-        Ok(question_scroll)
+        Ok(window_scroll)
+    }
+
+    /// Draws `screen` of the manager; while something is deleted, `deleting` is how many files
+    /// are done and how many there are.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the terminal.
+    pub fn draw_manager(
+        &mut self,
+        screen: &manager::screen::Screen,
+        deleting: Option<(usize, usize)>,
+    ) -> io::Result<()> {
+        self.terminal
+            .draw(|frame| manage::draw_manager(frame, screen, deleting))?;
+
+        Ok(())
     }
 
     /// Waits up to `wait` for a key and returns it as pressed; `None` when none came. Keys the
@@ -146,6 +167,8 @@ impl Tui {
             KeyCode::BackTab => Some(Key::PreviousColumn),
             KeyCode::Down => Some(Key::Down),
             KeyCode::Up => Some(Key::Up),
+            KeyCode::Left => Some(Key::Left),
+            KeyCode::Right => Some(Key::Right),
             KeyCode::Char(c) => Some(Key::Char(c)),
             _ => None,
         })
@@ -164,7 +187,7 @@ impl Drop for Tui {
 
 /// Draws `screen` on `frame`; `lines_scroll` is where the lines of the selected file are
 /// scrolled to, moved so that the cursor stays in sight; `tints` is the backgrounds of changed
-/// lines. Returns what [`draw_permission`] does.
+/// lines. Returns what [`draw_modal`] or [`draw_permission`] does, whichever window is open.
 fn draw(
     frame: &mut Frame,
     screen: &Screen,
@@ -194,11 +217,13 @@ fn draw(
     draw_files(frame, files_area, screen);
     draw_lines(frame, center, screen, lines_scroll, tints);
     draw_dialogs(frame, right, screen);
-    draw_modal(frame, center, screen, tints);
+    let dialog = draw_modal(frame, center, screen, tints);
     draw_sessions(frame, center, screen);
     draw_help(frame, columns, screen);
+    let question = draw_permission(frame, columns, screen);
 
-    draw_permission(frame, columns, screen)
+    // A window that is not open is scrolled by nothing, and the two are never open at once.
+    dialog.max(question)
 }
 
 /// Draws the open window of the agent's question over `area`: what it is about to do, as far as
@@ -394,11 +419,12 @@ fn draw_sessions(frame: &mut Frame, area: Rect, screen: &Screen) {
 
 /// Draws the open window of a dialog over the middle of `area`: the lines the message is about,
 /// as the diff shows them, with the backgrounds of `tints`; the messages, each under the name
-/// of who wrote it; and the field with the message being written. Nothing is drawn when no
-/// window is open.
-fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tints>) {
+/// of who wrote it, as far as they are scrolled; and the field with the message being written.
+/// Returns how many rows the messages can be scrolled by until the first is in sight. Nothing is
+/// drawn when no window is open.
+fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tints>) -> usize {
     let Some(modal) = screen.modal() else {
-        return;
+        return 0;
     };
     let area = area.inner(Margin::new(4, 2));
     let title = match (modal.dialog(), modal.about(), screen.modal_about()) {
@@ -422,11 +448,11 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tint
         (None, _, _) => format!("new dialog on {}", modal.target()),
     };
     let keys = if modal.editing().is_some() {
-        "Enter save · emptied, Enter deletes · ↑↓ another · Esc drop the change"
+        "Enter save · emptied, Enter deletes · Tab another · Esc drop the change"
     } else if screen.modal_taken() {
         "the agent is on this dialog · Enter send · Shift-Enter new line · Esc close"
     } else {
-        "Enter send · Shift-Enter new line · ↑ edit yours · Esc close"
+        "Enter send · Shift-Enter new line · Tab edit yours · Esc close"
     };
     let block = Block::bordered()
         .title(title)
@@ -520,7 +546,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tint
         }
         feed.push((Line::raw(""), false));
     }
-    draw_feed(frame, feed_area, feed);
+    let hidden = draw_feed(frame, feed_area, feed, modal.scroll());
 
     let input_title = match (modal.confirming(), modal.editing()) {
         (Some(true), _) => "Delete the message and its whole dialog? y/n"
@@ -530,19 +556,26 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tint
         (None, Some(_)) => "Editing your message".into(),
         (None, None) => "Message".into(),
     };
+    let mut input_block = Block::bordered().title(input_title);
+    // Right under the messages: the reviewer sees that these are not all of them.
+    if hidden > 0 {
+        input_block = input_block.title(Line::from("↑↓ Ctrl-U Ctrl-D scroll").right_aligned());
+    }
     let input = scrolled_to_end(
         input,
         input_area.width.saturating_sub(2),
         input_area.height.saturating_sub(2),
     )
-    .block(Block::bordered().title(input_title));
+    .block(input_block);
     frame.render_widget(input, input_area);
+
+    hidden
 }
 
-/// Draws the messages of a dialog window in `area`, a line each of `feed` wrapped, scrolled so
-/// that the newest are in sight. A line marked in `feed` has a thin line on its left, down all
-/// its rows.
-fn draw_feed(frame: &mut Frame, area: Rect, feed: Vec<(Line<'_>, bool)>) {
+/// Draws the messages of a dialog window in `area`, a line each of `feed` wrapped, `up` rows
+/// above the newest. A line marked in `feed` has a thin line on its left, down all its rows.
+/// Returns how many rows do not fit: as far up the messages can be scrolled.
+fn draw_feed(frame: &mut Frame, area: Rect, feed: Vec<(Line<'_>, bool)>, up: usize) -> usize {
     let [bar_area, text_area] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(area);
     let mut bars = Vec::new();
@@ -560,7 +593,8 @@ fn draw_feed(frame: &mut Frame, area: Rect, feed: Vec<(Line<'_>, bool)>) {
         lines.push(line);
     }
     let hidden = bars.len().saturating_sub(usize::from(text_area.height));
-    let scroll = (u16::try_from(hidden).unwrap_or(u16::MAX), 0);
+    let first = hidden.saturating_sub(up);
+    let scroll = (u16::try_from(first).unwrap_or(u16::MAX), 0);
 
     frame.render_widget(Paragraph::new(bars).scroll(scroll), bar_area);
     frame.render_widget(
@@ -569,6 +603,8 @@ fn draw_feed(frame: &mut Frame, area: Rect, feed: Vec<(Line<'_>, bool)>) {
             .scroll(scroll),
         text_area,
     );
+
+    hidden
 }
 
 /// Returns what names the file `path` of an edit of the agent in `iteration`, or `lines` of
@@ -872,13 +908,43 @@ fn number_label(screen: &Screen, iteration: IterationId) -> String {
 }
 
 /// Draws the list of iterations in `area`: a row each, with its number, how many of the files
-/// it changed are reviewed, a check when all are, and how many of its dialogs are open.
+/// it changed are reviewed, a check when all are, and how many of its dialogs are open, each
+/// one under another.
 fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
+    /// Is how many cells the files take at most to keep the dialogs in line: with more, those of
+    /// every row would be cut off at the frame. A longer row moves only its own.
+    const FILES_WIDTH: usize = 13;
+    /// Is how many digits a number has room for at least: a short list does not shift with
+    /// every tenth iteration.
+    const DIGITS: usize = 3;
+    let files_words = |iteration: &ClosedIteration| {
+        let noun = if iteration.files == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        format!("{}/{} {noun}", iteration.reviewed, iteration.files)
+    };
+
     // The rows of a selected range are marked as the selected lines are: they make one diff.
     let iterations = screen.iterations();
     let range = iterations.rows().filter(|rows| rows.start() != rows.end());
+    let files_width = iterations
+        .list()
+        .iter()
+        .map(|iteration| files_words(iteration).len())
+        .max()
+        .unwrap_or(0)
+        .min(FILES_WIDTH);
+    let digits = iterations
+        .list()
+        .iter()
+        .map(|iteration| iteration.number.to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max(DIGITS);
     // Above the iterations, where the next one comes: a row nothing selects.
-    let agent = agent_row(screen);
+    let agent = agent_row(screen, digits);
     let head = usize::from(agent.is_some());
     let items: Vec<ListItem> = agent
         .into_iter()
@@ -888,12 +954,12 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
                 .iter()
                 .enumerate()
                 .map(|(index, iteration)| {
-                    let files = iteration.files;
-                    let noun = if files == 1 { "file" } else { "files" };
-                    let check = reviewed_mark(iteration.reviewed == files);
+                    let check = reviewed_mark(iteration.reviewed == iteration.files);
                     let item = ListItem::new(format!(
-                        "#{:<3} {check} {}/{files} {noun}  {} open",
-                        iteration.number, iteration.reviewed, iteration.open_dialogs
+                        "#{:<digits$} {check} {:<files_width$}  {} open",
+                        iteration.number,
+                        files_words(iteration),
+                        iteration.open_dialogs
                     ));
                     if range.as_ref().is_some_and(|rows| rows.contains(&index)) {
                         item.style(Style::new().bg(SELECTION))
@@ -1002,7 +1068,7 @@ fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen, words: Vec<String
                 " {} files · {} ignored · db {}",
                 text::grouped(footprint.tracked),
                 text::grouped(footprint.ignored),
-                bytes(footprint.bytes)
+                text::bytes(footprint.bytes)
             )
             .dim(),
         );
@@ -1017,30 +1083,12 @@ fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen, words: Vec<String
     }
 }
 
-/// Returns `bytes` in the largest unit that keeps the number at 1 or more, with one decimal
-/// above bytes: "512 B", "64.0 KB", "1.2 MB".
-fn bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    // Precision is lost only far beyond any database.
-    #[allow(clippy::cast_precision_loss)]
-    let mut size = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
-    }
-    format!("{size:.1} {}", UNITS[unit])
-}
-
 /// Returns the row of the agent's state: working, or on the dialog it took, and of the agent
 /// gloss started, that it starts, asks something or stops, with a spinner that steps with each
 /// look at the database; `None` when no agent is in its turn. The words say no more than is
 /// known. It is laid out as the row of the iteration it becomes: the spinner in place of the
-/// number, the words where the files are.
-fn agent_row(screen: &Screen) -> Option<ListItem<'static>> {
+/// number, which takes `digits`, the words where the files are.
+fn agent_row(screen: &Screen, digits: usize) -> Option<ListItem<'static>> {
     const FRAMES: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
     let words = match (screen.service(), screen.taken()) {
         (Doing::Stopping, _) => "agent stopping".to_owned(),
@@ -1052,7 +1100,12 @@ fn agent_row(screen: &Screen) -> Option<ListItem<'static>> {
     };
     let spinner = FRAMES[screen.looks() % FRAMES.len()];
 
-    Some(ListItem::new(format!("{spinner:<4}   {words}").fg(ACCENT)))
+    // The spinner stands under the `#` and the number; the check of an iteration stays empty.
+    let number_width = 1 + digits;
+
+    Some(ListItem::new(
+        format!("{spinner:<number_width$}   {words}").fg(ACCENT),
+    ))
 }
 
 /// Draws the list of files of the selected iteration in `area`: two rows each. The first has the

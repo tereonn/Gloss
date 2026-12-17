@@ -11,25 +11,28 @@ use super::values::{kind_name, status_name, to_db};
 use crate::path::RelPath;
 use crate::record::{Change, Content, FileState, Status};
 
-/// Writes `changes` to `iteration` as one edit of the system, made at `now`, inside
-/// `transaction`.
-///
-/// # Errors
-///
-/// Returns the error of the database.
-pub fn insert_system_edit(
-    transaction: &Connection,
-    iteration: IterationId,
-    now: i64,
-    changes: Vec<Change>,
-) -> io::Result<()> {
-    let edit = insert_empty_edit(transaction, iteration, now)?;
+/// Is the condition on an edit aliased `e` that it was made in a turn, not [`EditOf::Outside`]
+/// the turns.
+pub const IN_TURN: &str = "e.author != 'outside'";
 
-    insert_changes(transaction, edit, changes)
+/// Is whose an edit is.
+#[derive(Clone, Copy)]
+pub enum EditOf {
+    /// Is the changes of a turn made for no dialog.
+    System,
+    /// Is the changes made outside the turns. Their edit comes before those of the turn, so that
+    /// these are compared with what it wrote.
+    Outside,
+    /// Is the changes the agent made for `dialog`, closed by the answer `message`; without
+    /// `message` the system closed the edit.
+    Agent {
+        dialog: DialogId,
+        message: Option<i64>,
+    },
 }
 
-/// Adds an edit of the system without states to `iteration`, made at `now`, inside `transaction`,
-/// and returns its row: the states are added to it with [`insert_state`].
+/// Adds an edit `of` its author without states to `iteration`, made at `now`, inside
+/// `transaction`, and returns its row: the states are added to it with [`insert_state`].
 ///
 /// # Errors
 ///
@@ -38,47 +41,39 @@ pub fn insert_empty_edit(
     transaction: &Connection,
     iteration: IterationId,
     now: i64,
+    of: EditOf,
 ) -> io::Result<i64> {
+    let (author, dialog, message) = match of {
+        EditOf::System => ("system", None, None),
+        EditOf::Outside => ("outside", None, None),
+        EditOf::Agent { dialog, message } => ("agent", Some(dialog.0), message),
+    };
     sql::execute(
         transaction,
-        "INSERT INTO edits (iteration_id, author, created_ns) VALUES (?1, 'system', ?2)",
-        params![iteration.0, now],
+        "INSERT INTO edits (iteration_id, author, dialog_id, message_id, created_ns) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![iteration.0, author, dialog, message, now],
     )?;
 
     Ok(transaction.last_insert_rowid())
 }
 
-/// Writes `changes` to `iteration` as the agent's edit for `dialog`, closed by the answer
-/// `message` and made at `now`, inside `transaction`; without `message` the system closed it.
-/// The edit is written even without changes: it says the agent changed nothing.
+/// Writes `changes` to `iteration` as one edit `of` its author, made at `now`, inside
+/// `transaction`. The edit is written even without changes: the agent's then says that it
+/// changed nothing.
 ///
 /// # Errors
 ///
 /// Returns the error of the database.
-pub fn insert_agent_edit(
+pub fn insert_edit(
     transaction: &Connection,
     iteration: IterationId,
-    dialog: DialogId,
-    message: Option<i64>,
     now: i64,
+    of: EditOf,
     changes: Vec<Change>,
 ) -> io::Result<()> {
-    sql::execute(
-        transaction,
-        "INSERT INTO edits (iteration_id, author, dialog_id, message_id, created_ns) \
-         VALUES (?1, 'agent', ?2, ?3, ?4)",
-        params![iteration.0, dialog.0, message, now],
-    )?;
+    let edit = insert_empty_edit(transaction, iteration, now, of)?;
 
-    insert_changes(transaction, transaction.last_insert_rowid(), changes)
-}
-
-/// Writes `changes` as the states of the edit `edit`, inside `transaction`.
-///
-/// # Errors
-///
-/// Returns the error of the database.
-fn insert_changes(transaction: &Connection, edit: i64, changes: Vec<Change>) -> io::Result<()> {
     for change in changes {
         let status = change.status();
         match change {
@@ -137,9 +132,9 @@ pub fn insert_state(
     )
 }
 
-/// Returns the content of `file` in its latest state among the edits aliased `e` that
-/// `condition` selects, a condition with the parameter `?2` bound to `value`; `None` when there
-/// is no such state or the file is gone in it.
+/// Returns the content of `file` in its latest state among those that `condition` selects, a
+/// condition on the states aliased `s` and their edits aliased `e`, with the parameter `?2`
+/// bound to `value`; `None` when there is no such state or the file is gone in it.
 ///
 /// # Errors
 ///

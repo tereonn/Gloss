@@ -18,9 +18,11 @@ use super::sql;
 /// are those the project is connected for, a row each. The open iteration keeps the dialog
 /// the agent took and has not answered yet, and whether a stop was held for it. An edit is the
 /// system's, or the agent's for a dialog: then it names the dialog and the answer that closed
-/// it; without the answer the system closed it. A dialog's id is the number the agent names
-/// it by, so the id of a deleted dialog is never given again. A session keeps the id of the
-/// conversation gloss itself had with the agent in it, as the agent gave it.
+/// it; without the answer the system closed it. What changed before the iteration was opened,
+/// outside the turns, is an edit from `outside`, the first one of the iteration. A dialog's id
+/// is the number the agent names it by, so the id of a deleted dialog is never given again. A
+/// session keeps the id of the conversation gloss itself had with the agent in it, as the agent
+/// gave it.
 const SCHEMA: &str = "
 CREATE TABLE agents (
     name TEXT PRIMARY KEY

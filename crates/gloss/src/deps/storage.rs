@@ -12,7 +12,7 @@ mod sql;
 mod states;
 mod values;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
@@ -21,11 +21,12 @@ use rusqlite::{Connection, params};
 use self::dialogs::{EDITABLE, IN_SESSION, PENDING};
 pub use self::history::{
     About, AgentEdit, Author, ChangedFile, ClosedIteration, Dialog, DialogDescriptor, DialogId,
-    DialogState, DiffOf, EditId, EditedFile, Footprint, Iteration, IterationId, Latest, Message,
-    MessageId, NewSnapshot, OnDiff, Recorded, Session, SessionId, Span, StateId, Stop, Tour,
-    TourId, Versions,
+    DialogState, DiffOf, EditId, EditedFile, Footprint, Iteration, IterationId, Kept, Latest,
+    Message, MessageId, NewSnapshot, OnDiff, Recorded, Session, SessionId, Span, StateId, Stop,
+    Tour, TourId, Versions,
 };
 use self::sql::column;
+use self::states::{EditOf, IN_TURN};
 use self::values::{
     agent_from_name, agent_name, author_name, kind_from_name, line_to_db, number_from, side_name,
     state_name, status_from_name, status_name, to_db,
@@ -67,15 +68,25 @@ pub trait Storage {
     fn open_iteration(&self, database: &Path) -> io::Result<Option<Iteration>>;
 
     /// Adds the person's prompt `text`, sent at `now_ns`, to the open iteration; when there is
-    /// none, opens one at `now_ns`. `None` is a prompt that is not the person's: the iteration
-    /// is opened, and nothing is added to it.
+    /// none, opens one at `now_ns`. `None` is no prompt of the person: the iteration is opened,
+    /// and no text is added to it.
+    ///
+    /// `outside` is what changed since the last iteration was closed. It is written to the
+    /// iteration opened here as an edit made outside the turns: no diff of an iteration shows
+    /// it. When an iteration is open already, `outside` is dropped: the changes are of its turn.
     ///
     /// Either everything is written or nothing is.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    fn add_prompt(&self, database: &Path, text: Option<&str>, now_ns: i128) -> io::Result<()>;
+    fn add_prompt(
+        &self,
+        database: &Path,
+        text: Option<&str>,
+        now_ns: i128,
+        outside: Vec<Change>,
+    ) -> io::Result<()>;
 
     /// Closes `iteration` at `now_ns` with `changes`, those not written yet.
     ///
@@ -83,8 +94,9 @@ pub trait Storage {
     /// agent's edit for the dialog without an answer, even when there are none: the edit was
     /// closed by the system, not by the agent. Otherwise they are one edit of the system, when
     /// there are any. An iteration left without an edit changed nothing and is deleted with its
-    /// prompts; its tours move to the last closed iteration, whose files are the same. When
-    /// `iteration` is not open any more, nothing is done.
+    /// prompts; its tours move to the last closed iteration, whose files are the same. One with
+    /// only an edit made outside the turns is closed and kept: the states of the files are in it.
+    /// When `iteration` is not open any more, nothing is done.
     ///
     /// Either everything is written or nothing is.
     ///
@@ -147,9 +159,9 @@ pub trait Storage {
     ) -> io::Result<bool>;
 
     /// Returns the closed iterations after the mark of the active session, oldest first, numbered
-    /// from 1 in this order, but those that changed no file, whose only edits are answers or
-    /// takes of the agent without changes. The iteration of the mark is #0: its end is where the
-    /// first diff starts.
+    /// from 1 in this order, but those that changed no file: their only edits are answers or
+    /// takes of the agent without changes, or were made outside the turns. The iteration of the
+    /// mark is #0: its end is where the first diff starts.
     ///
     /// The numbers are the same for the reviewer and the agent, so that both name iterations
     /// alike.
@@ -212,6 +224,42 @@ pub trait Storage {
     /// Returns the error of the database.
     fn footprint(&self, database: &Path) -> io::Result<Footprint>;
 
+    /// Returns what the history keeps of every path it ever recorded, in no order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn kept(&self, database: &Path) -> io::Result<Vec<Kept>>;
+
+    /// Deletes everything the history keeps of `files`, in all iterations and sessions: their
+    /// states, the marks that they are reviewed, the dialogs on them and the stops of tours in
+    /// them; a tour left without stops goes too. What the agent changed elsewhere for a deleted
+    /// dialog stays as the changes of its turn. The iterations stay, and those that changed
+    /// nothing else are no longer among the closed ones. The database gives the space back with
+    /// [`Storage::shrink`].
+    ///
+    /// `progress` is told how many of `files` are done, before each of them. Either everything is
+    /// deleted or nothing is, also when `progress` fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database, or that of `progress`.
+    fn forget(
+        &self,
+        database: &Path,
+        files: &[RelPath],
+        progress: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<()>;
+
+    /// Gives the space of what was deleted back to the system. Everything left is written anew,
+    /// which takes as much free space for a while. Returns how many bytes the database took and
+    /// takes now.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database; it is as it was then.
+    fn shrink(&self, database: &Path) -> io::Result<(u64, u64)>;
+
     /// Returns the texts of the person's prompts in the iterations of `span`, oldest first.
     ///
     /// # Errors
@@ -220,15 +268,17 @@ pub trait Storage {
     fn prompts(&self, database: &Path, span: Span) -> io::Result<Vec<String>>;
 
     /// Returns the files the iterations of `span` changed, by path, each with its latest
-    /// status in them.
+    /// status in them. A file changed only outside the turns is not among them.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
     fn iteration_files(&self, database: &Path, span: Span) -> io::Result<Vec<ChangedFile>>;
 
-    /// Returns what is kept of `file` before the first iteration of `span` and at the end of
-    /// its last.
+    /// Returns what is kept of `file` right before the turns of `span` first changed it and
+    /// right after they last did: what changed outside the turns before and after that is not in
+    /// the diff, what changed between is. For a file they did not change both are what it is at
+    /// the end of `span`.
     ///
     /// # Errors
     ///
@@ -493,7 +543,7 @@ impl Storage for SqliteStorage {
                 params![iteration.0, now],
             )?;
 
-            let edit = states::insert_empty_edit(transaction, iteration, now)?;
+            let edit = states::insert_empty_edit(transaction, iteration, now, EditOf::System)?;
             for file in files {
                 states::insert_state(transaction, edit, Status::Added, file?)?;
             }
@@ -528,7 +578,13 @@ impl Storage for SqliteStorage {
         )
     }
 
-    fn add_prompt(&self, database: &Path, text: Option<&str>, now_ns: i128) -> io::Result<()> {
+    fn add_prompt(
+        &self,
+        database: &Path,
+        text: Option<&str>,
+        now_ns: i128,
+        outside: Vec<Change>,
+    ) -> io::Result<()> {
         let now = to_db(now_ns)?;
 
         // Two prompts at once cannot both find no iteration and open two: the transaction locks
@@ -548,7 +604,12 @@ impl Storage for SqliteStorage {
                     "INSERT INTO iterations (started_ns) VALUES (?1)",
                     params![now],
                 )?;
-                transaction.last_insert_rowid()
+                let opened = transaction.last_insert_rowid();
+                if !outside.is_empty() {
+                    let iteration = IterationId(opened);
+                    states::insert_edit(transaction, iteration, now, EditOf::Outside, outside)?;
+                }
+                opened
             };
 
             if let Some(text) = text {
@@ -589,10 +650,14 @@ impl Storage for SqliteStorage {
 
             match taken.map(DialogId) {
                 Some(dialog) => {
-                    states::insert_agent_edit(transaction, iteration, dialog, None, now, changes)?;
+                    let of = EditOf::Agent {
+                        dialog,
+                        message: None,
+                    };
+                    states::insert_edit(transaction, iteration, now, of, changes)?;
                 }
                 None if !changes.is_empty() => {
-                    states::insert_system_edit(transaction, iteration, now, changes)?;
+                    states::insert_edit(transaction, iteration, now, EditOf::System, changes)?;
                 }
                 None if !edited => return delete_unchanged(transaction, iteration),
                 None => {}
@@ -636,7 +701,7 @@ impl Storage for SqliteStorage {
 
             // Without changes there is no edit: an empty one would only say that nothing happened.
             if !changes.is_empty() {
-                states::insert_system_edit(transaction, iteration, now, changes)?;
+                states::insert_edit(transaction, iteration, now, EditOf::System, changes)?;
             }
             sql::execute(
                 transaction,
@@ -672,7 +737,11 @@ impl Storage for SqliteStorage {
             }
 
             let answer = insert_message(transaction, dialog, Author::Agent, text, now)?;
-            states::insert_agent_edit(transaction, iteration, dialog, Some(answer), now, changes)?;
+            let of = EditOf::Agent {
+                dialog,
+                message: Some(answer),
+            };
+            states::insert_edit(transaction, iteration, now, of, changes)?;
             sql::execute(
                 transaction,
                 "UPDATE iterations SET taken_dialog_id = NULL WHERE id = ?1",
@@ -686,20 +755,22 @@ impl Storage for SqliteStorage {
     fn closed_iterations(&self, database: &Path) -> io::Result<Vec<ClosedIteration>> {
         let mut number = 0;
 
-        // The joins leave out an iteration without states: it changed no file. The dialogs are
-        // counted apart: joined, they would multiply the states.
+        // The joins leave out an iteration without states of its turn: it changed no file. The
+        // dialogs are counted apart: joined, they would multiply the states.
         sql::rows(
             &schema::open(database)?,
-            "SELECT i.id, COUNT(DISTINCT s.path), \
-                 (SELECT COUNT(*) FROM dialogs d \
-                  WHERE d.iteration_id = i.id AND d.state = ?1), \
-                 (SELECT COUNT(*) FROM reviewed r WHERE r.iteration_id = i.id) \
-             FROM iterations i \
-             JOIN edits e ON e.iteration_id = i.id \
-             JOIN states s ON s.edit_id = e.id \
-             WHERE i.finished_ns IS NOT NULL \
-             AND i.id > (SELECT iteration_id FROM sessions WHERE active = 1) \
-             GROUP BY i.id ORDER BY i.id",
+            &format!(
+                "SELECT i.id, COUNT(DISTINCT s.path), \
+                     (SELECT COUNT(*) FROM dialogs d \
+                      WHERE d.iteration_id = i.id AND d.state = ?1), \
+                     (SELECT COUNT(*) FROM reviewed r WHERE r.iteration_id = i.id) \
+                 FROM iterations i \
+                 JOIN edits e ON e.iteration_id = i.id AND {IN_TURN} \
+                 JOIN states s ON s.edit_id = e.id \
+                 WHERE i.finished_ns IS NOT NULL \
+                 AND i.id > (SELECT iteration_id FROM sessions WHERE active = 1) \
+                 GROUP BY i.id ORDER BY i.id"
+            ),
             params![state_name(DialogState::Open)],
             |row| {
                 number += 1;
@@ -835,6 +906,115 @@ impl Storage for SqliteStorage {
         )
     }
 
+    fn kept(&self, database: &Path) -> io::Result<Vec<Kept>> {
+        let connection = schema::open(database)?;
+        let mut kept: HashMap<Vec<u8>, (i64, i64)> = HashMap::new();
+
+        // The length of a content is known without reading it. Grouped by the database, the rows
+        // would be read in the order of the paths, far from that of the file.
+        let states: Vec<(Vec<u8>, i64)> = sql::rows(
+            &connection,
+            "SELECT path, COALESCE(LENGTH(data), 0) FROM states",
+            [],
+            |row| Ok((column(row, 0)?, column(row, 1)?)),
+        )?;
+        for (path, bytes) in states {
+            kept.entry(path).or_default().0 += bytes;
+        }
+        let dialogs: Vec<Vec<u8>> =
+            sql::rows(&connection, "SELECT path FROM dialogs", [], |row| {
+                column(row, 0)
+            })?;
+        for path in dialogs {
+            kept.entry(path).or_default().1 += 1;
+        }
+
+        kept.into_iter()
+            .map(|(path, (bytes, dialogs))| {
+                Ok(Kept {
+                    path: RelPath::from_bytes(path),
+                    bytes: u64::try_from(bytes).map_err(io::Error::other)?,
+                    dialogs: number_from(dialogs)?,
+                })
+            })
+            .collect()
+    }
+
+    fn forget(
+        &self,
+        database: &Path,
+        files: &[RelPath],
+        mut progress: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<()> {
+        sql::transaction(&mut schema::open(database)?, |transaction| {
+            // A temporary table is this connection's alone and goes with it.
+            sql::execute(
+                transaction,
+                "CREATE TEMP TABLE forgotten (path BLOB PRIMARY KEY) WITHOUT ROWID",
+                [],
+            )?;
+            for file in files {
+                sql::execute(
+                    transaction,
+                    "INSERT OR IGNORE INTO forgotten (path) VALUES (?1)",
+                    params![file.as_bytes()],
+                )?;
+            }
+
+            // What points to a row goes before the row.
+            for statement in [
+                "UPDATE iterations SET taken_dialog_id = NULL WHERE taken_dialog_id IN \
+                 (SELECT id FROM dialogs WHERE path IN (SELECT path FROM forgotten))",
+                "UPDATE edits SET author = 'system', dialog_id = NULL, message_id = NULL \
+                 WHERE dialog_id IN \
+                 (SELECT id FROM dialogs WHERE path IN (SELECT path FROM forgotten))",
+                "DELETE FROM messages WHERE dialog_id IN \
+                 (SELECT id FROM dialogs WHERE path IN (SELECT path FROM forgotten))",
+                "DELETE FROM dialogs WHERE path IN (SELECT path FROM forgotten)",
+                // A message of another dialog may be about an edit of a forgotten file: its words
+                // stay.
+                "UPDATE messages SET state_id = NULL, first_side = NULL, first_line = NULL, \
+                 last_side = NULL, last_line = NULL WHERE state_id IN \
+                 (SELECT id FROM states WHERE path IN (SELECT path FROM forgotten))",
+                "DELETE FROM reviewed WHERE path IN (SELECT path FROM forgotten)",
+                "DELETE FROM stops WHERE path IN (SELECT path FROM forgotten)",
+                "DELETE FROM tours WHERE id NOT IN (SELECT tour_id FROM stops)",
+            ] {
+                sql::execute(transaction, statement, [])?;
+            }
+
+            // The contents are what takes the time: file by file, so that it is known how far it
+            // is.
+            for (done, file) in files.iter().enumerate() {
+                progress(done)?;
+                sql::execute(
+                    transaction,
+                    "DELETE FROM states WHERE path = ?1",
+                    params![file.as_bytes()],
+                )?;
+            }
+
+            Ok(())
+        })
+    }
+
+    fn shrink(&self, database: &Path) -> io::Result<(u64, u64)> {
+        let connection = schema::open(database)?;
+        let size = || {
+            sql::always(
+                &connection,
+                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+                [],
+                |row| u64::try_from(column::<i64>(row, 0)?).map_err(io::Error::other),
+            )
+        };
+
+        let before = size()?;
+        sql::execute(&connection, "VACUUM", [])?;
+
+        Ok((before, size()?))
+    }
+
     fn update_snapshots(&self, database: &Path, snapshots: &[NewSnapshot]) -> io::Result<()> {
         if snapshots.is_empty() {
             return Ok(());
@@ -870,10 +1050,12 @@ impl Storage for SqliteStorage {
     fn iteration_files(&self, database: &Path, span: Span) -> io::Result<Vec<ChangedFile>> {
         sql::rows(
             &schema::open(database)?,
-            "SELECT path, status FROM states WHERE id IN ( \
-                 SELECT MAX(s.id) FROM states s JOIN edits e ON e.id = s.edit_id \
-                 WHERE e.iteration_id BETWEEN ?1 AND ?2 GROUP BY s.path \
-             ) ORDER BY path",
+            &format!(
+                "SELECT path, status FROM states WHERE id IN ( \
+                     SELECT MAX(s.id) FROM states s JOIN edits e ON e.id = s.edit_id \
+                     WHERE e.iteration_id BETWEEN ?1 AND ?2 AND {IN_TURN} GROUP BY s.path \
+                 ) ORDER BY path"
+            ),
             params![span.first.0, span.last.0],
             |row| {
                 Ok(ChangedFile {
@@ -886,18 +1068,30 @@ impl Storage for SqliteStorage {
 
     fn file_versions(&self, database: &Path, span: Span, file: &RelPath) -> io::Result<Versions> {
         let connection = schema::open(database)?;
-        let content_in = |comparison: &str, iteration: IterationId| {
-            states::latest_content(
-                &connection,
-                &format!("e.iteration_id {comparison} ?2"),
-                file,
-                iteration.0,
-            )
+        let content = |condition: &str, value: i64| {
+            states::latest_content(&connection, condition, file, value)
+        };
+        // The states of a file are numbered in the order they are written, across iterations.
+        let (first, last): (Option<i64>, Option<i64>) = sql::always(
+            &connection,
+            &format!(
+                "SELECT MIN(s.id), MAX(s.id) FROM states s JOIN edits e ON e.id = s.edit_id \
+                 WHERE s.path = ?1 AND e.iteration_id BETWEEN ?2 AND ?3 AND {IN_TURN}"
+            ),
+            params![file.as_bytes(), span.first.0, span.last.0],
+            |row| Ok((column(row, 0)?, column(row, 1)?)),
+        )?;
+        let (Some(first), Some(last)) = (first, last) else {
+            let content = content("e.iteration_id <= ?2", span.last.0)?;
+            return Ok(Versions {
+                before: content.clone(),
+                after: content,
+            });
         };
 
         Ok(Versions {
-            before: content_in("<", span.first)?,
-            after: content_in("<=", span.last)?,
+            before: content("s.id < ?2", first)?,
+            after: content("s.id = ?2", last)?,
         })
     }
 

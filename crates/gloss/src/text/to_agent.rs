@@ -80,10 +80,12 @@ pub fn instructions(service: bool) -> String {
      {}; answer before taking the next one. A dialog that needs words only is answered \
      without taking it.\n\
      \n\
-     Tours. When the reviewer asks you to find, trace or locate something (how something \
-     works, where something is used, what calls something), answer with a tour as well as \
-     with words: the reviewer walks its stops in their interface instead of copying paths \
-     from the chat.\n\
+     Tours. A tour is places in the code the reviewer walks in their interface instead of \
+     copying paths from the chat. Make one only when the reviewer explicitly asks for a tour, \
+     or agrees to one you offered. A question is not a request for a tour, also one on how \
+     something works or where it is used: answer it in words. When a tour would make the \
+     answer clearer, offer it in one line at the end of the answer, and make it only after the \
+     reviewer says yes.\n\
      `{} \"<question>\" <stop>...` makes a route: one place leading to the next, \
      numbered. A route follows the calls: each stop includes the line that calls the next \
      stop, and its note says what is called there. When the route comes back to a caller, the \
@@ -95,8 +97,8 @@ pub fn instructions(service: bool) -> String {
      Read the line numbers off the file as it is now, never from memory: gloss checks every \
      stop and refuses the whole tour when one points past the end of a file or at a file it \
      does not follow; fix the stops and run it again. Make the tour at the end of your turn, \
-     after your edits: its lines are those of the files when your turn ends. One tour per \
-     question.",
+     after your edits: its lines are those of the files when your turn ends. A tour answers \
+     one question; what else is asked does not go into it.",
         show_command("<id>"),
         take_command("<id>"),
         reply_command("<id>"),

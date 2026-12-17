@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::agent::{Agent, Registration};
+use crate::path::RelPath;
 use crate::release::{REPOSITORY, Version};
 
 /// Returns the question that asks the person to pick one of `agents` by its number.
@@ -48,12 +49,17 @@ pub fn looking_for_files() -> &'static str {
 
 /// Returns how far init is: `done` files of `total` are recorded.
 pub fn indexing(done: usize, total: usize) -> String {
+    format!("Indexing  {}", progress(done, total))
+}
+
+/// Returns a bar of how many files of `total` are `done`, with the numbers after it.
+pub fn progress(done: usize, total: usize) -> String {
     /// Is how many cells the bar takes.
     const BAR: usize = 20;
     let filled = (done * BAR).checked_div(total).unwrap_or(BAR);
 
     format!(
-        "Indexing  [{}{}]  {} / {} files",
+        "[{}{}]  {} / {} files",
         "█".repeat(filled),
         "░".repeat(BAR.saturating_sub(filled)),
         grouped(done),
@@ -73,6 +79,86 @@ pub fn grouped(number: usize) -> String {
     }
 
     text
+}
+
+/// Returns `bytes` in the largest unit that keeps the number at 1 or more, with one decimal
+/// above bytes: "512 B", "64.0 KB", "1.2 MB".
+pub fn bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    // Precision is lost only far beyond any database.
+    #[allow(clippy::cast_precision_loss)]
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
+}
+
+/// Returns `number` with `noun`, in the plural unless there is one: "1 file", "1 234 files".
+fn counted(number: usize, noun: &str) -> String {
+    let end = if number == 1 { "" } else { "s" };
+
+    format!("{} {noun}{end}", grouped(number))
+}
+
+/// Returns the warning before everything the history keeps of `path` is deleted: `files` files
+/// of `size` bytes with `dialogs` dialogs on them. While gloss still follows it, when
+/// `followed`, its files are recorded anew. A line for each thing to know.
+pub fn forget_question(
+    path: &RelPath,
+    files: usize,
+    size: u64,
+    dialogs: usize,
+    followed: bool,
+) -> String {
+    let dialogs = match dialogs {
+        0 => String::new(),
+        dialogs => format!(" and {}", counted(dialogs, "dialog")),
+    };
+    let mut question = format!(
+        "Delete the whole history of {path}?\n{}, {}{dialogs}.\nThis cannot be undone. The files \
+         themselves stay.",
+        counted(files, "file"),
+        bytes(size)
+    );
+    if followed {
+        question.push_str("\ngloss still follows it and will record it anew at the next turn.");
+    }
+
+    question
+}
+
+/// Returns what the manager is doing while the space of what it deleted is given back.
+pub fn shrinking() -> &'static str {
+    "Shrinking the database…"
+}
+
+/// Returns what the manager deleted: the history of `files` files; `shrunk` is how many bytes the
+/// database took and takes now, or why it still takes as many.
+pub fn forgotten(files: usize, shrunk: &io::Result<(u64, u64)>) -> String {
+    let deleted = format!("Deleted the history of {}", counted(files, "file"));
+
+    match shrunk {
+        Ok((before, after)) => format!(
+            "{deleted}; the database was {}, now {}.",
+            bytes(*before),
+            bytes(*after)
+        ),
+        Err(error) => format!(
+            "{deleted}, but the database could not be made smaller: {error}. gloss will reuse \
+             the space."
+        ),
+    }
+}
+
+/// Returns the failure of the manager with `error`.
+pub fn manager_failed(error: &io::Error) -> String {
+    format!("gloss manager: {error}")
 }
 
 /// Returns what init did: the agent, how many files it recorded and how many of them without
