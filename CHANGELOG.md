@@ -20,6 +20,7 @@ The history of 0.4 is read as it is: there is nothing to do before you update fr
 
 ### Fixed
 
+- `gloss` and `gloss manager` end when their terminal is closed under them, as with `nohup`, instead of running on at a whole core of the processor.
 - A message that cannot be written, because its dialog, its file or the message itself was deleted or changed in another window, is no longer lost: the review says so and opens its window again with your text.
 - Editing or deleting a message of yours can no longer change another message, written after yours was deleted.
 - `y` to the question about an agent that has not ended its turn closes only the iteration it asked about, not one opened since.

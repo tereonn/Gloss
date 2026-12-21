@@ -368,6 +368,11 @@ pub fn not_connected() -> String {
     "gloss is not connected here; run gloss init".to_owned()
 }
 
+/// Returns why the review and the manager end when the terminal they are in is closed.
+pub fn terminal_closed() -> &'static str {
+    "the terminal is closed"
+}
+
 /// Returns the failure of the review with `error`.
 pub fn review_failed(error: &io::Error) -> String {
     format!("gloss review: {error}")

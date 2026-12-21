@@ -4,10 +4,11 @@
 
 mod code;
 mod fit;
+mod input;
 mod manage;
 
-use std::io;
 use std::time::Duration;
+use std::{io, mem};
 
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
@@ -24,6 +25,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use self::code::{LinesScroll, draw_lines, modal_code};
 use self::fit::{cells, end_of_path, short_name, spaced, wrapped};
+use self::input::Input;
 use super::tints::Tints;
 use crate::deps::storage::{Author, DialogState, Tour};
 use crate::manager;
@@ -60,8 +62,8 @@ const SELECTION: Color = Color::Blue;
 
 /// Is the terminal taken by the review.
 pub struct Tui {
-    /// Is the terminal in the full-screen mode.
-    terminal: DefaultTerminal,
+    /// Is the terminal in the full-screen mode; `None` only while the `Tui` is dropped.
+    terminal: Option<DefaultTerminal>,
     /// Is where the lines of the selected file are scrolled to.
     lines_scroll: LinesScroll,
     /// Is the backgrounds of the changed lines; `None` when the terminal does not tell its own.
@@ -69,6 +71,8 @@ pub struct Tui {
     /// Is whether the terminal was asked to tell keys apart that it sends alike by default,
     /// such as `Shift-Enter` and `Enter`; it is asked back when the `Tui` is dropped.
     enhanced_keys: bool,
+    /// Is where the keys are waited for.
+    input: Input,
 }
 
 impl Tui {
@@ -90,10 +94,11 @@ impl Tui {
         }
 
         Ok(Tui {
-            terminal,
+            terminal: Some(terminal),
             lines_scroll: LinesScroll::default(),
             tints,
             enhanced_keys,
+            input: Input::open(),
         })
     }
 
@@ -105,11 +110,13 @@ impl Tui {
     ///
     /// Returns the error of the terminal.
     pub fn draw(&mut self, screen: &Screen) -> io::Result<usize> {
+        let Some(terminal) = &mut self.terminal else {
+            return Ok(0);
+        };
         let lines_scroll = &mut self.lines_scroll;
         let tints = self.tints;
         let mut window_scroll = 0;
-        self.terminal
-            .draw(|frame| window_scroll = draw(frame, screen, lines_scroll, tints))?;
+        terminal.draw(|frame| window_scroll = draw(frame, screen, lines_scroll, tints))?;
 
         Ok(window_scroll)
     }
@@ -125,8 +132,10 @@ impl Tui {
         screen: &manager::screen::Screen,
         deleting: Option<(usize, usize)>,
     ) -> io::Result<()> {
-        self.terminal
-            .draw(|frame| manage::draw_manager(frame, screen, deleting))?;
+        let Some(terminal) = &mut self.terminal else {
+            return Ok(());
+        };
+        terminal.draw(|frame| manage::draw_manager(frame, screen, deleting))?;
 
         Ok(())
     }
@@ -136,9 +145,9 @@ impl Tui {
     ///
     /// # Errors
     ///
-    /// Returns the error of the terminal.
+    /// Returns the error of the terminal; [`crate::text::terminal_closed`] when it was closed.
     pub fn next_key(&mut self, wait: Duration) -> io::Result<Option<Key>> {
-        if !event::poll(wait)? {
+        if !self.input.poll(wait)? {
             return Ok(None);
         }
         let Event::Key(key) = event::read()? else {
@@ -175,6 +184,13 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
+        if self.input.closed() {
+            // A closed terminal has nothing to put back. ratatui would try and print its failure
+            // to stderr, often the same terminal: that panics, and gloss is aborted before the
+            // review leaves and stops its agent. So its terminal is not dropped at all.
+            mem::forget(self.terminal.take());
+            return;
+        }
         if self.enhanced_keys {
             // The terminal is put back as well as it can be; an error here has nowhere to go.
             let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);

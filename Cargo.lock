@@ -1544,6 +1544,7 @@ dependencies = [
  "libc",
  "ratatui",
  "rusqlite",
+ "rustix",
  "serde_json",
  "similar",
  "syntect",

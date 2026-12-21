@@ -20,7 +20,10 @@ serde_json ={ version = "1.0", features = ["preserve_order"] }
 syntect ={ version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 terminal-colorsaurus = "1"
 
+# `event`: `poll` of the terminal, to tell a closed one; crossterm 0.29 reads it without end.
+# It is crossterm's own rustix: nothing new is built.
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event"] }
 # `setsid`: the window `gloss gui` starts lives apart from the terminal; std has it unstable.
 libc = "0.2"
 
