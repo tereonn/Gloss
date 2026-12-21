@@ -1,0 +1,21 @@
+{
+  "name": "gloss-gui-page",
+  "private": true,
+  "type": "module",
+  "description": "The page of the gloss window: built into dist/, which Tauri puts into gloss-gui.",
+  "scripts": {
+    "build": "tsc -p . && node static.js",
+    "check": "prettier --check . && eslint . && tsc -p . --noEmit",
+    "format": "prettier --write ."
+  },
+  "prettier": {
+    "printWidth": 100
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "eslint": "9.39.5",
+    "prettier": "3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.76.0"
+  }
+}

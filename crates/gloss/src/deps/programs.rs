@@ -1,9 +1,10 @@
-//! Running other programs: once, until they end, or started to be talked to by lines. How a
-//! program knows that gloss started it is known only here.
+//! Running other programs: once, until they end, started to be talked to by lines, or let go
+//! apart from the terminal. How a program knows that gloss started it is known only here.
 
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -62,6 +63,14 @@ pub trait Programs {
     /// A missing program is an error of kind `NotFound`; a program that failed is an error with
     /// what it wrote to stderr.
     fn run(&self, program: &OsStr, args: &[&OsStr]) -> io::Result<String>;
+
+    /// Starts the program at `program` with `args` apart from the terminal of gloss, and does not
+    /// wait for it: it lives on when gloss has ended and the terminal is closed, and gets no
+    /// signal of the terminal. It gets no input; what it writes goes to the end of the file `log`,
+    /// or nowhere without one.
+    ///
+    /// A missing program is an error of kind `NotFound`, with the path in its words.
+    fn release(&self, program: &Path, args: &[&OsStr], log: Option<&Path>) -> io::Result<()>;
 }
 
 /// Is the programs of the operating system.
@@ -138,6 +147,30 @@ impl Programs for OsPrograms {
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+
+    // It is not an agent: no variable is added.
+    fn release(&self, program: &Path, args: &[&OsStr], log: Option<&Path>) -> io::Result<()> {
+        // Without the log what the program says is lost.
+        let log = log
+            .and_then(|log| File::options().create(true).append(true).open(log).ok())
+            .and_then(|log| Some((log.try_clone().ok()?, log)));
+        let (out, errors) = match log {
+            Some((out, errors)) => (Stdio::from(out), Stdio::from(errors)),
+            None => (Stdio::null(), Stdio::null()),
+        };
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(errors);
+        apart_from_terminal(&mut command);
+
+        // The child is let go: nobody waits for it.
+        command.spawn().map(drop).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", program.display()))
+        })
+    }
 }
 
 /// Is a program of the operating system started by gloss.
@@ -204,6 +237,38 @@ fn kill_started_by(child: &Child) {
         .args(["/T", "/F", "/PID", &child.id().to_string()])
         .stdin(Stdio::null())
         .output();
+}
+
+/// Makes `command` start its program in a session of its own: without a terminal to control it,
+/// neither Ctrl-C nor the hangup of a closed terminal reaches it. A group of its own would keep
+/// it from Ctrl-C only.
+#[cfg(unix)]
+fn apart_from_terminal(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: between fork and exec the closure only calls `setsid`, which is async-signal-safe
+    // and takes no lock.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Makes `command` start its program with a console of its own that has no window: neither
+/// Ctrl-C nor the closing of the console of gloss reaches it, and the console programs it starts
+/// (the agent by `.cmd`, git) take that same hidden console. Without a console, each of them
+/// would open a window of its own.
+#[cfg(windows)]
+fn apart_from_terminal(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    /// Is `CREATE_NO_WINDOW` of the Windows API.
+    const NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(NO_WINDOW);
 }
 
 /// Calls `take` with each line of `stream`, without its end, until the stream closes or `take`

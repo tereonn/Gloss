@@ -14,7 +14,7 @@ mod values;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
 
@@ -22,8 +22,8 @@ use self::dialogs::{EDITABLE, IN_SESSION, PENDING};
 pub use self::history::{
     About, AgentEdit, Author, ChangedFile, ClosedIteration, Dialog, DialogDescriptor, DialogId,
     DialogState, DiffOf, EditId, EditedFile, Footprint, Iteration, IterationId, Kept, Latest,
-    Message, MessageId, NewSnapshot, OnDiff, Recorded, Session, SessionId, Span, StateId, Stop,
-    Tour, TourId, Versions,
+    Message, MessageId, NewSnapshot, OnDiff, Recorded, SeenMessage, Session, SessionId, Span,
+    StateId, Stop, Tour, TourId, Versions,
 };
 use self::sql::column;
 use self::states::{EditOf, IN_TURN};
@@ -38,6 +38,27 @@ use crate::target::{LineRef, Target};
 
 /// Is the storage of the history as the rest of gloss sees it.
 pub trait Storage {
+    /// Is a watch over a database: what it was when it was last asked about.
+    type Watch;
+
+    /// Starts watching `database`, so that [`changed`](Storage::changed) can tell when it is
+    /// written to.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn watch(&self, database: &Path) -> io::Result<Self::Watch>;
+
+    /// Returns whether the database of `watch` was written to since the last call, or since it
+    /// is watched: by any program, this one included; or whether another database is in its
+    /// place now, which is watched from then on. What is read after the call is at least as new
+    /// as its answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database, also when there is none any more.
+    fn changed(&self, watch: &mut Self::Watch) -> io::Result<Written>;
+
     /// Creates at `database` the history of a project connected for `agent`: the first
     /// iteration, opened and closed at `now_ns`, holds one edit of the system in which every
     /// file of `files` is added; the session of the whole history, active, is marked on it.
@@ -178,7 +199,9 @@ pub trait Storage {
     /// Returns the error of the database.
     fn reviewed_files(&self, database: &Path, iteration: IterationId) -> io::Result<Vec<RelPath>>;
 
-    /// Marks `file` of `iteration` reviewed, or takes the mark off when not `reviewed`.
+    /// Marks `file` of `iteration` reviewed, or takes the mark off when not `reviewed`. A file
+    /// the iteration does not have, its history may be deleted, is not marked: nothing would
+    /// take the mark off, and it would be counted.
     ///
     /// # Errors
     ///
@@ -404,19 +427,22 @@ pub trait Storage {
     ) -> io::Result<()>;
 
     /// Replaces the text of `message` with `text`, when the reviewer can still change it.
+    /// Returns whether the message is still there as they saw it: `false` when it was deleted or
+    /// changed since, and nothing is done then.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    fn edit_message(&self, database: &Path, message: MessageId, text: &str) -> io::Result<()>;
+    fn edit_message(&self, database: &Path, message: &SeenMessage, text: &str) -> io::Result<bool>;
 
     /// Deletes `message`, when the reviewer can still change it; the first message of a dialog
-    /// goes with the whole dialog.
+    /// goes with the whole dialog. Returns whether the message was still there as they saw it:
+    /// `false` when it was deleted or changed since, and nothing is done then.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    fn delete_message(&self, database: &Path, message: MessageId) -> io::Result<()>;
+    fn delete_message(&self, database: &Path, message: &SeenMessage) -> io::Result<bool>;
 
     /// Returns the sessions, in the order of their marks, then of their creation.
     ///
@@ -515,7 +541,87 @@ pub trait Storage {
 #[derive(Clone, Copy)]
 pub struct SqliteStorage;
 
+/// Is what was done to a watched database since the last look.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// Is nothing.
+    No,
+    /// Is that it was written to.
+    Yes,
+    /// Is that another database was put in its place: `gloss remove` and `gloss init`. Nothing
+    /// read from the one before is true of it.
+    Anew,
+}
+
+/// Is a watch over an SQLite file.
+pub struct SqliteWatch {
+    /// Is a connection that stays open: only over one connection does the version tell anything.
+    connection: Connection,
+    /// Is the version of the data when it was last asked.
+    version: i64,
+    /// Is the path of the file.
+    path: PathBuf,
+    /// Is which file it was when the watch began. The connection keeps a deleted file open and
+    /// sees no change in the one put in its place.
+    file: FileId,
+}
+
+/// Is which file a path leads to.
+#[cfg(unix)]
+type FileId = (u64, u64);
+
+/// Is which file a path leads to: where an open file cannot be deleted, only that it is there.
+#[cfg(not(unix))]
+type FileId = ();
+
+/// Returns which file `path` leads to.
+///
+/// # Errors
+///
+/// Returns the error of the file system, also when there is no file.
+fn file_id(path: &Path) -> io::Result<FileId> {
+    let metadata = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        drop(metadata);
+        Ok(())
+    }
+}
+
 impl Storage for SqliteStorage {
+    type Watch = SqliteWatch;
+
+    fn watch(&self, database: &Path) -> io::Result<SqliteWatch> {
+        let connection = schema::open(database)?;
+        let version = schema::data_version(&connection)?;
+
+        Ok(SqliteWatch {
+            connection,
+            version,
+            path: database.to_owned(),
+            file: file_id(database)?,
+        })
+    }
+
+    fn changed(&self, watch: &mut SqliteWatch) -> io::Result<Written> {
+        if file_id(&watch.path).ok() != Some(watch.file) {
+            // Without the file the error is that of opening it.
+            *watch = self.watch(&watch.path)?;
+            return Ok(Written::Anew);
+        }
+        let version = schema::data_version(&watch.connection)?;
+        if std::mem::replace(&mut watch.version, version) == version {
+            return Ok(Written::No);
+        }
+
+        Ok(Written::Yes)
+    }
+
     fn create<I>(&self, database: &Path, now_ns: i128, agent: Agent, files: I) -> io::Result<()>
     where
         I: IntoIterator<Item = io::Result<FileState>>,
@@ -802,14 +908,19 @@ impl Storage for SqliteStorage {
         reviewed: bool,
     ) -> io::Result<()> {
         let statement = if reviewed {
-            "INSERT OR IGNORE INTO reviewed (iteration_id, path) VALUES (?1, ?2)"
+            format!(
+                "INSERT OR IGNORE INTO reviewed (iteration_id, path) \
+                 SELECT ?1, ?2 WHERE EXISTS ( \
+                     SELECT 1 FROM states s JOIN edits e ON e.id = s.edit_id \
+                     WHERE s.path = ?2 AND e.iteration_id = ?1 AND {IN_TURN})"
+            )
         } else {
-            "DELETE FROM reviewed WHERE iteration_id = ?1 AND path = ?2"
+            "DELETE FROM reviewed WHERE iteration_id = ?1 AND path = ?2".to_owned()
         };
 
         sql::execute(
             &schema::open(database)?,
-            statement,
+            &statement,
             params![iteration.0, file.as_bytes()],
         )
     }
@@ -1292,18 +1403,30 @@ impl Storage for SqliteStorage {
         )
     }
 
-    fn edit_message(&self, database: &Path, message: MessageId, text: &str) -> io::Result<()> {
-        sql::execute(
-            &schema::open(database)?,
-            &format!("UPDATE messages AS m SET text = ?2 WHERE m.id = ?1 AND {EDITABLE}"),
-            params![message.0, text],
-        )
+    fn edit_message(&self, database: &Path, message: &SeenMessage, text: &str) -> io::Result<bool> {
+        // Nothing comes between the checks and the change: the transaction locks the database
+        // before them.
+        sql::transaction(&mut schema::open(database)?, |transaction| {
+            if !is_as_seen(transaction, message)? {
+                return Ok(false);
+            }
+            sql::execute(
+                transaction,
+                &format!("UPDATE messages AS m SET text = ?2 WHERE m.id = ?1 AND {EDITABLE}"),
+                params![message.id.0, text],
+            )?;
+
+            Ok(true)
+        })
     }
 
-    fn delete_message(&self, database: &Path, message: MessageId) -> io::Result<()> {
-        // The agent's answer cannot come between the check and the deletion: the transaction
-        // locks the database before both.
+    fn delete_message(&self, database: &Path, message: &SeenMessage) -> io::Result<bool> {
+        // The agent's answer cannot come between the checks and the deletion: the transaction
+        // locks the database before them.
         sql::transaction(&mut schema::open(database)?, |transaction| {
+            if !is_as_seen(transaction, message)? {
+                return Ok(false);
+            }
             let found: Option<(i64, bool)> = sql::row(
                 transaction,
                 &format!(
@@ -1311,18 +1434,19 @@ impl Storage for SqliteStorage {
                      m.id = (SELECT MIN(id) FROM messages WHERE dialog_id = m.dialog_id) \
                      FROM messages m WHERE m.id = ?1 AND {EDITABLE}"
                 ),
-                params![message.0],
+                params![message.id.0],
                 |row| Ok((column(row, 0)?, column(row, 1)?)),
             )?;
             let Some((dialog, first)) = found else {
-                return Ok(());
+                return Ok(true);
             };
             if !first {
-                return sql::execute(
+                sql::execute(
                     transaction,
                     "DELETE FROM messages WHERE id = ?1",
-                    params![message.0],
-                );
+                    params![message.id.0],
+                )?;
+                return Ok(true);
             }
 
             // The agent has done nothing for a dialog whose first message can be changed: nothing
@@ -1336,7 +1460,9 @@ impl Storage for SqliteStorage {
                 transaction,
                 "DELETE FROM dialogs WHERE id = ?1",
                 params![dialog],
-            )
+            )?;
+
+            Ok(true)
         })
     }
 
@@ -1539,6 +1665,21 @@ fn insert_message(
     )?;
 
     Ok(transaction.last_insert_rowid())
+}
+
+/// Returns whether `message` is in the database of `transaction` as the reviewer saw it: of the
+/// same time and with the same text, not another one under its id.
+///
+/// # Errors
+///
+/// Returns the error of the database.
+fn is_as_seen(transaction: &Connection, message: &SeenMessage) -> io::Result<bool> {
+    sql::always(
+        transaction,
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND created_ns = ?2 AND text = ?3)",
+        params![message.id.0, to_db(message.created_ns)?, message.text],
+        |row| column(row, 0),
+    )
 }
 
 /// Deletes the open `iteration`, which has no edits, inside `transaction`: its prompts go with

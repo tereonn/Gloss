@@ -35,7 +35,7 @@ impl Span {
 }
 
 /// Is an edit: the changes of files written at once. Edits are ordered as they were made.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EditId(pub(super) i64);
 
 /// Is the state of one file written by one edit.
@@ -55,7 +55,7 @@ pub struct Iteration {
 }
 
 /// Is a session.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(pub(super) i64);
 
 /// Is a session: a mark on an iteration, from which the reviewer follows the changes.
@@ -74,6 +74,7 @@ pub struct Session {
 }
 
 /// Is a closed iteration of the active session that changed files.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ClosedIteration {
     /// Is the iteration.
     pub id: IterationId,
@@ -169,6 +170,27 @@ pub struct Dialog {
     pub unanswered: Vec<AgentEdit>,
 }
 
+impl Dialog {
+    /// Returns the agent's edits for the dialog, each with the answer that closed it, then those
+    /// the system closed.
+    pub fn edits(&self) -> impl Iterator<Item = (&AgentEdit, Option<&Message>)> {
+        let answered = self
+            .messages
+            .iter()
+            .filter_map(|message| Some((message.edit.as_ref()?, Some(message))));
+
+        answered.chain(self.unanswered.iter().map(|edit| (edit, None)))
+    }
+
+    /// Returns the file the agent's edits for the dialog left in `state`; `None` when there is
+    /// none any more: it goes with the history of the file.
+    pub fn edited_file(&self, state: StateId) -> Option<&EditedFile> {
+        self.edits()
+            .flat_map(|(edit, _)| &edit.files)
+            .find(|file| file.state == state)
+    }
+}
+
 /// Is a message.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MessageId(pub(super) i64);
@@ -195,6 +217,18 @@ pub struct Message {
     /// Is the lines of that diff the message points to; `None` when it is about the whole
     /// file.
     pub lines: Option<Target>,
+}
+
+/// Is a message of the reviewer as they saw it when they took it to change it. The id alone does
+/// not name it: the database gives that of a deleted message to the next one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SeenMessage {
+    /// Is the message.
+    pub id: MessageId,
+    /// Is when it was written, in nanoseconds since the Unix epoch.
+    pub created_ns: i128,
+    /// Is its text then.
+    pub text: String,
 }
 
 /// Is the diff a message of the reviewer is about, besides the lines of its dialog.
@@ -226,6 +260,7 @@ pub enum DiffOf {
 }
 
 /// Is what of a diff a message of the reviewer is about.
+#[derive(Clone)]
 pub struct OnDiff {
     /// Is the diff.
     pub diff: DiffOf,
@@ -286,7 +321,7 @@ pub struct Latest {
 }
 
 /// Is a tour.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TourId(pub(super) i64);
 
 /// Shows the tour as its number.

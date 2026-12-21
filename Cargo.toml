@@ -1,3 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/gloss"]
+members = ["crates/gloss", "crates/gloss-gui"]
+# The window needs the browser libraries of the system: it is built only when asked for, with
+# `-p gloss-gui`.
+default-members = ["crates/gloss"]
+
+# One number for both programs: `gloss gui` runs only the window of its own version.
+[workspace.package]
+version = "0.5.0"

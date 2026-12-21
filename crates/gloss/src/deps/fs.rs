@@ -19,8 +19,8 @@ pub trait Fs {
     /// Returns the file of the running program itself, not of a link to it.
     fn current_program(&self) -> io::Result<PathBuf>;
 
-    /// Puts the file `new` in place of `program`, which may be running; both are in one file
-    /// system. After an error `program` is as it was.
+    /// Puts the file `new` in place of `program`, which may be running or missing; both are in
+    /// one file system. After an error `program` is as it was.
     fn replace_program(&self, new: &Path, program: &Path) -> io::Result<()>;
 
     /// Returns whether `path` is a directory; a missing path is not an error.
@@ -97,6 +97,9 @@ impl Fs for OsFs {
     // the old one stays as `.old.exe` until the next replacement.
     #[cfg(windows)]
     fn replace_program(&self, new: &Path, program: &Path) -> io::Result<()> {
+        if !self.is_file_or_link(program)? {
+            return fs::rename(new, program);
+        }
         let old = program.with_extension("old.exe");
         fs::rename(program, &old)?;
 

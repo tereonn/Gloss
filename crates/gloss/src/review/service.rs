@@ -53,6 +53,11 @@ pub struct Service<P: Programs> {
     opened_ns: Option<i128>,
     /// Is the questions of the agent whether it may do something, oldest first.
     asks: VecDeque<Permission>,
+    /// Is the id the agent gave its conversation, with the session to keep it in, until it is
+    /// written there.
+    unwritten: Option<(SessionId, String)>,
+    /// Is how the turn of the agent ended, until [`Service::look`] has told it.
+    ended: Option<Ended>,
 }
 
 impl<P: Programs> Service<P> {
@@ -65,6 +70,8 @@ impl<P: Programs> Service<P> {
             began: false,
             opened_ns: None,
             asks: VecDeque::new(),
+            unwritten: None,
+            ended: None,
         }
     }
 
@@ -134,38 +141,52 @@ impl<P: Programs> Service<P> {
     ///
     /// # Errors
     ///
-    /// Returns the error of the database.
+    /// Returns the error of the database; nothing is lost then: the next call goes on from what
+    /// was not written.
     pub fn look(
         &mut self,
         storage: &impl Storage,
         database: &Path,
         wait: Duration,
     ) -> io::Result<Option<Ended>> {
-        let ended = self.hear(storage, database, wait)?;
+        self.write_conversation(storage, database)?;
+        if self.ended.is_none() {
+            self.hear(storage, database, wait)?;
+        }
         self.note_iteration(storage, database)?;
 
-        Ok(ended)
+        Ok(self.ended.take())
     }
 
-    /// Does what [`Service::look`] does with the conversation.
+    /// Keeps the id of the conversation in its session, if it is not there yet.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    fn hear(
-        &mut self,
-        storage: &impl Storage,
-        database: &Path,
-        wait: Duration,
-    ) -> io::Result<Option<Ended>> {
+    fn write_conversation(&mut self, storage: &impl Storage, database: &Path) -> io::Result<()> {
+        if let Some((session, id)) = &self.unwritten {
+            storage.set_conversation(database, *session, id)?;
+            self.unwritten = None;
+        }
+
+        Ok(())
+    }
+
+    /// Takes what happened in the conversation, up to the end of the turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn hear(&mut self, storage: &impl Storage, database: &Path, wait: Duration) -> io::Result<()> {
         while let Some((session, conversation)) = self.conversation.as_mut() {
             let ended = match conversation.next(wait) {
                 None => {
                     self.asks.retain(|ask| conversation.waits(ask));
-                    return Ok(None);
+                    return Ok(());
                 }
                 Some(Event::Opened(id)) => {
-                    storage.set_conversation(database, *session, &id)?;
+                    self.unwritten = Some((*session, id));
+                    self.write_conversation(storage, database)?;
                     continue;
                 }
                 Some(Event::Began) => {
@@ -189,11 +210,12 @@ impl<P: Programs> Service<P> {
             let worked = self.doing != Doing::Nothing;
             self.rest();
             if worked {
-                return Ok(Some(ended));
+                self.ended = Some(ended);
+                return Ok(());
             }
         }
 
-        Ok(None)
+        Ok(())
     }
 
     /// Answers the question of the agent that waits with its choice of the index `choice`.

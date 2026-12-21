@@ -5,7 +5,7 @@
 
 use std::io;
 use std::marker;
-use std::path::Path;
+use std::path::PathBuf;
 
 use super::colours::Colours;
 use super::edits::EditRow;
@@ -14,90 +14,247 @@ use super::placed::Placed;
 use super::screen::{Panel, Screen, View};
 use crate::carry::{self, Carried, Later};
 use crate::deps::storage::{
-    ClosedIteration, Dialog, DialogId, DialogState, IterationId, Span, Storage, Versions,
+    ChangedFile, ClosedIteration, Dialog, DialogId, DialogState, IterationId, SessionId, Span,
+    Storage, TourId, Versions, Written,
 };
-use crate::diff;
+use crate::diff::{self, Count};
 use crate::path::RelPath;
 use crate::record::Status;
+use crate::target::Target;
+use crate::text;
 
-/// Is what fills the screen from the history of a project.
-pub struct Loader<'a, S> {
-    /// Is the storage of the history.
-    storage: &'a S,
-    /// Is the database of the history.
-    database: &'a Path,
-    /// Is the colours of the code.
-    colours: Colours,
-    /// Is the last closed iteration the screen knows of; `None` before the first look.
-    last_closed: Option<IterationId>,
-    /// Is every dialog carried into a later iteration, with where it is there; found when the
-    /// iterations are listed.
-    carried: Vec<(DialogId, Carried)>,
+/// Is what the screen goes without when a load breaks off; a later one has the earlier in it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Unfinished {
+    /// Is nothing: every load got to its end.
+    Nothing,
+    /// Is the dialogs or the lines of the selected file.
+    File,
+    /// Is the files of the selected iterations.
+    Files,
+    /// Is everything of the active session.
+    Session,
 }
 
-impl<'a, S: Storage> Loader<'a, S> {
+/// Is where a dialog is carried, with what of the dialog that depends on: closing or answering it
+/// changes nothing here.
+struct CarriedDialog {
+    /// Is the dialog.
+    id: DialogId,
+    /// Is the diff it was started on.
+    span: Span,
+    /// Is its lines there.
+    target: Target,
+    /// Is the later iterations that show it, oldest first, with its lines in each.
+    places: Vec<Carried>,
+}
+
+impl CarriedDialog {
+    /// Returns whether this is where `dialog` is carried.
+    fn is_of(&self, dialog: &Dialog) -> bool {
+        let data = &dialog.data;
+
+        self.id == data.id && self.span == data.span() && self.target == data.target
+    }
+}
+
+/// Is what is shown of a tour: the tour with its iteration, the index of the stop, its file and
+/// lines. The index alone is not enough: a stop that was deleted leaves it to the next one.
+type ShownStop = (
+    TourId,
+    IterationId,
+    Option<usize>,
+    RelPath,
+    Option<(usize, usize)>,
+);
+
+/// Is what fills the screen from the history of a project.
+pub struct Loader<S: Storage> {
+    /// Is the storage of the history.
+    storage: S,
+    /// Is the database of the history.
+    database: PathBuf,
+    /// Is the colours of the code.
+    colours: Colours,
+    /// Is what tells that the database was written to; `None` before the first look.
+    watch: Option<S::Watch>,
+    /// Is whether the database has what the screen does not show yet.
+    stale: bool,
+    /// Is the load that began and did not get to its end.
+    unfinished: Unfinished,
+    /// Is the session on the screen; `None` before the first look and while one is loaded.
+    session: Option<SessionId>,
+    /// Is the iterations `carried` was found in, each with how many files it changed: a closed one
+    /// changes only when the history of a file is deleted.
+    carried_in: Vec<(IterationId, usize)>,
+    /// Is where the dialogs are carried, in the order the database has them. After a load that
+    /// broke off it lacks some: the next one finds them.
+    carried: Vec<CarriedDialog>,
+}
+
+impl<S: Storage> Loader<S> {
     /// Returns the loader of the history in `database`; the first [`Loader::look`] fills the
     /// screen.
-    pub fn new(storage: &'a S, database: &'a Path) -> Loader<'a, S>
+    pub fn new(storage: S, database: PathBuf) -> Loader<S>
     where
         S: Copy + marker::Send + 'static,
     {
         Loader {
             storage,
+            colours: Colours::new(storage, &database),
             database,
-            colours: Colours::new(*storage, database),
-            last_closed: None,
+            watch: None,
+            stale: true,
+            unfinished: Unfinished::Nothing,
+            session: None,
+            carried_in: Vec::new(),
             carried: Vec::new(),
         }
     }
 
-    /// Brings to `screen` what the agent changed in the history since the last look: whether it
-    /// is in its turn, the tours, the dialogs it took or answered, the iterations it closed.
+    /// Brings to `screen` what changed in the history since the last look, whoever changed it;
+    /// returns whether another session was made the active one elsewhere. Without changes it
+    /// costs one quick query.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database; the next look brings what this one did not.
+    pub fn look(&mut self, screen: &mut Screen) -> io::Result<bool> {
+        match &mut self.watch {
+            None => self.watch = Some(self.storage.watch(&self.database)?),
+            Some(watch) => match self.storage.changed(watch)? {
+                Written::No => {}
+                Written::Yes => self.stale = true,
+                // The ids of the new history name other things: nothing is kept, and it is not
+                // a session switched elsewhere.
+                Written::Anew => {
+                    self.stale = true;
+                    self.session = None;
+                    self.carried_in.clear();
+                    self.carried.clear();
+                    self.begin(Unfinished::Session);
+                }
+            },
+        }
+        // A load may have broken off without a write to the database: its version is the same
+        // then. Marked stale, it is not forgotten when the reading fails again.
+        if self.unfinished != Unfinished::Nothing {
+            self.stale = true;
+        }
+        if self.stale {
+            let switched = self.reread(screen)?;
+            self.stale = false;
+            return Ok(switched);
+        }
+        screen.count_look();
+
+        Ok(false)
+    }
+
+    /// Checks everything on `screen` against the database and changes only what is different
+    /// there: what is selected, the cursor and the open windows stay. Returns whether another
+    /// session was made the active one elsewhere.
+    ///
+    /// The lines of the shown file are not read again: its iteration is closed and does not
+    /// change.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    pub fn look(&mut self, screen: &mut Screen) -> io::Result<()> {
+    fn reread(&mut self, screen: &mut Screen) -> io::Result<bool> {
+        let active = self.storage.active_session(&self.database)?;
+        let id = active.as_ref().map(|session| session.id);
+        let switched = self.session.is_some() && self.session != id;
+        if switched {
+            let name = active.and_then(|session| session.name);
+            screen.session_changed();
+            screen.set_notice(text::session_switched(name.as_deref()));
+            self.begin(Unfinished::Session);
+        }
+        self.session = id;
+
         // The agent is in its turn while an iteration is open; the history grows in it too.
-        let open = self.storage.open_iteration(self.database)?;
+        let open = self.storage.open_iteration(&self.database)?;
         screen.set_working(open.is_some());
-        screen.set_footprint(self.storage.footprint(self.database)?);
-        // A tour comes when its iteration closes, or at once when the agent is not in its turn.
-        screen.set_tours(self.storage.tours(self.database)?);
-
-        // The agent takes a dialog and answers it inside its turn: the dialogs change before the
-        // iteration closes, and what the reviewer can change in them with it.
-        let taken = open.and_then(|iteration| iteration.taken);
-        // An answer in words only takes no dialog, and its iteration may leave no trace: that the
-        // dialog waits no more is what tells of it.
-        let waiting = self.storage.pending_dialogs(self.database)?;
-        if taken != screen.taken() || waiting != screen.waiting() {
-            screen.set_taken(taken);
-            screen.set_waiting(waiting);
-            self.dialogs(screen)?;
+        screen.set_taken(open.and_then(|iteration| iteration.taken));
+        screen.set_waiting(self.storage.pending_dialogs(&self.database)?);
+        screen.set_footprint(self.storage.footprint(&self.database)?);
+        if self.unfinished == Unfinished::Session {
+            self.load_session(screen)?;
+            return Ok(switched);
         }
 
-        let newest = self.storage.last_closed_iteration(self.database)?;
-        if newest != self.last_closed {
-            self.last_closed = newest;
-            if self.iterations(screen)? {
-                self.load_files(screen)?;
-            }
+        let stop = shown_stop(screen);
+        screen.set_tours(self.storage.tours(&self.database)?);
+        // At once: when what follows fails, the lines of the stop that is gone are shown, and the
+        // stop does not change any more.
+        if stop.is_some() && stop != shown_stop(screen) {
+            self.begin(Unfinished::File);
+        }
+        // The lines of a stop that stays are shown already: loaded anew, they would take the
+        // cursor back to its start because of a change in another file.
+        let lines = stop.is_none() || self.unfinished != Unfinished::Nothing;
+        let reselected = self.iterations(screen)?;
+        if reselected || self.unfinished == Unfinished::Files {
+            self.read_files(screen, lines)?;
+            return Ok(false);
+        }
+        if self.unfinished == Unfinished::File {
+            self.load_lines(screen)?;
+        }
+        let Some(span) = screen.iterations().span() else {
+            return Ok(false);
+        };
+        if self.dialogs(screen)? {
+            self.read_files(screen, lines)?;
+            return Ok(false);
         }
 
-        Ok(())
+        let files = self.storage.iteration_files(&self.database, span)?;
+        let reviewed = self.reviewed(span)?;
+        let seen = |file: &ChangedFile| (file.path.clone(), file.status);
+        let mut reselected = false;
+        if !files.iter().map(seen).eq(screen.files().iter().map(seen)) {
+            let counts = self.counts(span, &files)?;
+            reselected = screen.refresh_files(files, counts);
+        }
+        screen.set_reviewed(reviewed);
+        if reselected {
+            self.read_file(screen, lines)?;
+        }
+
+        Ok(false)
     }
 
-    /// Loads everything on `screen` anew: another session is the active one.
+    /// Notes that the load `what` begins, unless one it is a part of has.
+    fn begin(&mut self, what: Unfinished) {
+        self.unfinished = self.unfinished.max(what);
+    }
+
+    /// Notes that the load `what` got to its end, with all that is a part of it.
+    fn finish(&mut self, what: Unfinished) {
+        if self.unfinished <= what {
+            self.unfinished = Unfinished::Nothing;
+        }
+    }
+
+    /// Loads everything on `screen` anew: another session is the active one. The dialogs that
+    /// wait for the agent come with the next [`Loader::look`].
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
     pub fn load_session(&mut self, screen: &mut Screen) -> io::Result<()> {
-        screen.set_tours(self.storage.tours(self.database)?);
+        self.session = None;
+        self.begin(Unfinished::Session);
+        let active = self.storage.active_session(&self.database)?;
+        self.session = active.map(|session| session.id);
+        screen.set_tours(self.storage.tours(&self.database)?);
         self.iterations(screen)?;
+        self.load_files(screen)?;
+        self.finish(Unfinished::Session);
 
-        self.load_files(screen)
+        Ok(())
     }
 
     /// Loads the files of the selected iterations of `screen` with how many lines each has added
@@ -108,26 +265,63 @@ impl<'a, S: Storage> Loader<'a, S> {
     ///
     /// Returns the error of the database.
     pub fn load_files(&mut self, screen: &mut Screen) -> io::Result<()> {
+        self.read_files(screen, true)
+    }
+
+    /// Does what [`Loader::load_files`] does; without the lines when not `lines`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn read_files(&mut self, screen: &mut Screen, lines: bool) -> io::Result<()> {
+        self.begin(Unfinished::Files);
         let mut files = Vec::new();
         let mut counts = Vec::new();
         let mut reviewed = Vec::new();
         if let Some(span) = screen.iterations().span() {
-            files = self.storage.iteration_files(self.database, span)?;
-            for file in &files {
-                let versions = self
-                    .storage
-                    .file_versions(self.database, span, &file.path)?;
-                counts.push(diff::count(file.status, &versions));
-            }
-            if span.first == span.last {
-                reviewed = self.storage.reviewed_files(self.database, span.last)?;
-            }
+            files = self.storage.iteration_files(&self.database, span)?;
+            counts = self.counts(span, &files)?;
+            reviewed = self.reviewed(span)?;
             self.colours.ahead(span, files.clone());
         }
         screen.set_files(files, counts);
         screen.set_reviewed(reviewed);
+        self.read_file(screen, lines)?;
+        self.finish(Unfinished::Files);
 
-        self.load_file(screen)
+        Ok(())
+    }
+
+    /// Returns how many lines each of `files`, those of `span`, has added and removed; `None`
+    /// for a file that is not compared by lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn counts(&self, span: Span, files: &[ChangedFile]) -> io::Result<Vec<Option<Count>>> {
+        files
+            .iter()
+            .map(|file| {
+                let versions = self
+                    .storage
+                    .file_versions(&self.database, span, &file.path)?;
+                Ok(diff::count(file.status, &versions))
+            })
+            .collect()
+    }
+
+    /// Returns the files of `span` the reviewer marked reviewed: they do it in one iteration
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn reviewed(&self, span: Span) -> io::Result<Vec<RelPath>> {
+        if span.first == span.last {
+            self.storage.reviewed_files(&self.database, span.last)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// Loads the lines of the selected file of `screen`, and the dialogs: leaving the edits of a
@@ -138,9 +332,25 @@ impl<'a, S: Storage> Loader<'a, S> {
     ///
     /// Returns the error of the database.
     pub fn load_file(&mut self, screen: &mut Screen) -> io::Result<()> {
-        self.dialogs(screen)?;
+        self.read_file(screen, true)
+    }
 
-        self.load_lines(screen)
+    /// Does what [`Loader::load_file`] does; without the lines when not `lines`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database.
+    fn read_file(&mut self, screen: &mut Screen, lines: bool) -> io::Result<()> {
+        self.begin(Unfinished::File);
+        if self.dialogs(screen)? {
+            return self.read_files(screen, lines);
+        }
+        if lines {
+            return self.load_lines(screen);
+        }
+        self.finish(Unfinished::File);
+
+        Ok(())
     }
 
     /// Loads the lines `screen` asks for, in its view: of the selected file, edit or stop of a
@@ -151,13 +361,15 @@ impl<'a, S: Storage> Loader<'a, S> {
     ///
     /// Returns the error of the database.
     pub fn load_lines(&mut self, screen: &mut Screen) -> io::Result<()> {
+        self.begin(Unfinished::File);
         if let Some(tour) = screen.unopened_tour() {
-            self.storage.open_tour(self.database, tour)?;
-            screen.set_tours(self.storage.tours(self.database)?);
+            self.storage.open_tour(&self.database, tour)?;
+            screen.set_tours(self.storage.tours(&self.database)?);
         }
         let Some((path, status, versions)) = self.selected_versions(screen)? else {
             self.colours.show_none();
             screen.set_lines(Lines::default());
+            self.finish(Unfinished::File);
             return Ok(());
         };
 
@@ -171,6 +383,7 @@ impl<'a, S: Storage> Loader<'a, S> {
         };
         let pieces = self.colours.show(&path, &versions, &lines);
         screen.set_lines(Lines::new(lines, pieces, diff::whole_anchors(&versions)));
+        self.finish(Unfinished::File);
 
         Ok(())
     }
@@ -182,9 +395,12 @@ impl<'a, S: Storage> Loader<'a, S> {
     ///
     /// Returns the error of the database.
     pub fn load_dialogs(&mut self, screen: &mut Screen) -> io::Result<()> {
-        self.iterations(screen)?;
+        // The selected iteration may have been deleted elsewhere.
+        if self.iterations(screen)? || self.dialogs(screen)? {
+            self.load_files(screen)?;
+        }
 
-        self.dialogs(screen)
+        Ok(())
     }
 
     /// Loads which files of `iteration`, the selected one of `screen`, are reviewed, after a
@@ -194,8 +410,11 @@ impl<'a, S: Storage> Loader<'a, S> {
     ///
     /// Returns the error of the database.
     pub fn load_reviewed(&mut self, screen: &mut Screen, iteration: IterationId) -> io::Result<()> {
-        screen.set_reviewed(self.storage.reviewed_files(self.database, iteration)?);
-        self.iterations(screen)?;
+        // The selected iteration may have been deleted elsewhere.
+        if self.iterations(screen)? {
+            return self.load_files(screen);
+        }
+        screen.set_reviewed(self.storage.reviewed_files(&self.database, iteration)?);
 
         Ok(())
     }
@@ -206,7 +425,7 @@ impl<'a, S: Storage> Loader<'a, S> {
     ///
     /// Returns the error of the database.
     pub fn load_tours(&mut self, screen: &mut Screen) -> io::Result<()> {
-        screen.set_tours(self.storage.tours(self.database)?);
+        screen.set_tours(self.storage.tours(&self.database)?);
 
         self.load_lines(screen)
     }
@@ -243,7 +462,7 @@ impl<'a, S: Storage> Loader<'a, S> {
                 let span = Span::one(tour.iteration);
                 let versions = self
                     .storage
-                    .file_versions(self.database, span, &stop.file)?;
+                    .file_versions(&self.database, span, &stop.file)?;
                 let versions = Versions {
                     before: versions.after.clone(),
                     after: versions.after,
@@ -258,7 +477,7 @@ impl<'a, S: Storage> Loader<'a, S> {
                 }) => {
                     let versions =
                         self.storage
-                            .edit_versions(self.database, edit.id, &file.path)?;
+                            .edit_versions(&self.database, edit.id, &file.path)?;
                     return Ok(Some((file.path.clone(), file.status, versions)));
                 }
                 Some(EditRow { span, file, .. }) => (Some(span), file),
@@ -271,7 +490,7 @@ impl<'a, S: Storage> Loader<'a, S> {
         };
         let versions = self
             .storage
-            .file_versions(self.database, span, &file.path)?;
+            .file_versions(&self.database, span, &file.path)?;
 
         Ok(Some((file.path.clone(), file.status, versions)))
     }
@@ -282,43 +501,47 @@ impl<'a, S: Storage> Loader<'a, S> {
     /// The dialogs carried into one iteration from earlier ones come first, on their lines
     /// there; nothing is carried into the diff of a range.
     ///
+    /// Returns whether the files are to be loaded, as [`Screen::set_dialogs`] says.
+    ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    fn dialogs(&self, screen: &mut Screen) -> io::Result<()> {
+    fn dialogs(&self, screen: &mut Screen) -> io::Result<bool> {
         let Some(span) = screen.dialogs_of() else {
-            screen.set_dialogs(Vec::new());
-            return Ok(());
+            return Ok(screen.set_dialogs(Vec::new()));
         };
 
         let mut dialogs = Vec::new();
-        for (dialog, carried) in &self.carried {
-            if span != Span::one(carried.iteration) {
+        for CarriedDialog { id, places, .. } in &self.carried {
+            let Some(place) = places
+                .iter()
+                .find(|place| span == Span::one(place.iteration))
+            else {
                 continue;
-            }
-            if let Some(dialog) = self.storage.read_dialog(self.database, *dialog)? {
-                dialogs.push(Placed::carried(dialog, carried.clone()));
+            };
+            if let Some(dialog) = self.storage.read_dialog(&self.database, *id)? {
+                dialogs.push(Placed::carried(dialog, place.clone()));
             }
         }
-        for dialog in self.storage.read_span_dialogs(self.database, span)? {
+        for dialog in self.storage.read_span_dialogs(&self.database, span)? {
             if dialog.data.span() == span {
                 dialogs.push(Placed::own(dialog));
                 continue;
             }
             let versions = self.storage.file_versions(
-                self.database,
+                &self.database,
                 dialog.data.span(),
                 &dialog.data.target.file,
             )?;
             dialogs.push(Placed::after_range(dialog, &versions));
         }
-        screen.set_dialogs(dialogs);
 
-        Ok(())
+        Ok(screen.set_dialogs(dialogs))
     }
 
     /// Lists the iterations of the active session on `screen`, with the session's name, and
-    /// finds where every dialog is carried; returns whether another iteration is selected now.
+    /// finds where the dialogs are carried, as far as that may have changed; returns whether
+    /// another iteration is selected now.
     ///
     /// The row of an iteration counts the open dialogs carried into it too.
     ///
@@ -326,24 +549,22 @@ impl<'a, S: Storage> Loader<'a, S> {
     ///
     /// Returns the error of the database.
     fn iterations(&mut self, screen: &mut Screen) -> io::Result<bool> {
-        let iterations = self.storage.closed_iterations(self.database)?;
+        let iterations = self.storage.closed_iterations(&self.database)?;
         let name = self
             .storage
-            .active_session(self.database)?
+            .active_session(&self.database)?
             .and_then(|session| session.name);
         screen.set_session_name(name);
-        let dialogs = self.storage.read_dialogs(self.database)?;
-        let carried = self.carry(&iterations, &dialogs)?;
+        let dialogs = self.storage.read_dialogs(&self.database)?;
+        self.carry(&iterations, &dialogs)?;
 
         let open = |iteration: IterationId| {
-            carried
+            dialogs
                 .iter()
-                .filter(|(dialog, carried)| {
-                    carried.iteration == iteration
-                        && dialogs.iter().any(|shown| {
-                            shown.data.id == *dialog && shown.data.state == DialogState::Open
-                        })
-                })
+                .zip(&self.carried)
+                .filter(|(dialog, _)| dialog.data.state == DialogState::Open)
+                .flat_map(|(_, carried)| &carried.places)
+                .filter(|place| place.iteration == iteration)
                 .count()
         };
         let iterations = iterations
@@ -353,60 +574,102 @@ impl<'a, S: Storage> Loader<'a, S> {
                 ..iteration
             })
             .collect();
-        self.carried = carried;
 
         Ok(screen.set_iterations(iterations))
     }
 
-    /// Returns where `dialogs` are carried in the later of `iterations`, oldest first, by dialog.
+    /// Brings `carried` up to date: where each of `dialogs` is carried in the later of
+    /// `iterations`, oldest first. It takes long: every later version of the file of a dialog is
+    /// compared, so only what is not known is found.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the database; what was found by then is kept.
+    fn carry(&mut self, iterations: &[ClosedIteration], dialogs: &[Dialog]) -> io::Result<()> {
+        let carried_in: Vec<_> = iterations
+            .iter()
+            .map(|iteration| (iteration.id, iteration.files))
+            .collect();
+        if self.carried_in != carried_in {
+            self.carried.clear();
+            self.carried_in = carried_in;
+        }
+        self.carried
+            .retain(|carried| dialogs.iter().any(|dialog| carried.is_of(dialog)));
+        if self.carried.len() == dialogs.len() {
+            return Ok(());
+        }
+
+        let mut changed = Vec::new();
+        for iteration in iterations {
+            let span = Span::one(iteration.id);
+            changed.push((span, self.storage.iteration_files(&self.database, span)?));
+        }
+        // What is kept is in the order of `dialogs`, so that a missing one goes to its own index.
+        for (index, dialog) in dialogs.iter().enumerate() {
+            let known = self.carried.get(index);
+            if known.is_some_and(|carried| carried.is_of(dialog)) {
+                continue;
+            }
+            let carried = CarriedDialog {
+                id: dialog.data.id,
+                span: dialog.data.span(),
+                target: dialog.data.target.clone(),
+                places: self.places(dialog, &changed)?,
+            };
+            self.carried.insert(index, carried);
+        }
+
+        Ok(())
+    }
+
+    /// Returns where `dialog` is carried; `changed` is the iterations, oldest first, with the
+    /// files each changed.
     ///
     /// # Errors
     ///
     /// Returns the error of the database.
-    fn carry(
+    fn places(
         &self,
-        iterations: &[ClosedIteration],
-        dialogs: &[Dialog],
-    ) -> io::Result<Vec<(DialogId, Carried)>> {
-        let mut changed = Vec::new();
-        for iteration in iterations {
-            let span = Span::one(iteration.id);
-            changed.push((span, self.storage.iteration_files(self.database, span)?));
-        }
-
-        let mut carried = Vec::new();
-        for dialog in dialogs {
-            let file = &dialog.data.target.file;
-            let Some(start) = changed
-                .iter()
-                .position(|(span, _)| span.last == dialog.data.iteration)
-            else {
-                continue;
-            };
-            let mut later = Vec::new();
-            for (span, files) in &changed[start + 1..] {
-                if let Some(changed) = files.iter().find(|changed| changed.path == *file) {
-                    later.push(Later {
-                        iteration: span.last,
-                        status: changed.status,
-                        versions: self.storage.file_versions(self.database, *span, file)?,
-                    });
-                }
+        dialog: &Dialog,
+        changed: &[(Span, Vec<ChangedFile>)],
+    ) -> io::Result<Vec<Carried>> {
+        let file = &dialog.data.target.file;
+        let Some(start) = changed
+            .iter()
+            .position(|(span, _)| span.last == dialog.data.iteration)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut later = Vec::new();
+        for (span, files) in &changed[start + 1..] {
+            if let Some(changed) = files.iter().find(|changed| changed.path == *file) {
+                later.push(Later {
+                    iteration: span.last,
+                    status: changed.status,
+                    versions: self.storage.file_versions(&self.database, *span, file)?,
+                });
             }
-            if later.is_empty() {
-                continue;
-            }
-
-            let origin = self
-                .storage
-                .file_versions(self.database, dialog.data.span(), file)?;
-            carried.extend(
-                carry::carry(&dialog.data.target, &origin, &later)
-                    .into_iter()
-                    .map(|place| (dialog.data.id, place)),
-            );
         }
+        if later.is_empty() {
+            return Ok(Vec::new());
+        }
+        let origin = self
+            .storage
+            .file_versions(&self.database, dialog.data.span(), file)?;
 
-        Ok(carried)
+        Ok(carry::carry(&dialog.data.target, &origin, &later))
     }
+}
+
+/// Returns the stop `screen` shows.
+fn shown_stop(screen: &Screen) -> Option<ShownStop> {
+    let (tour, stop) = screen.selected_stop()?;
+    let index = screen.stop_place().map(|(_, index)| index);
+    let lines = stop
+        .lines
+        .as_ref()
+        .map(|lines| (*lines.start(), *lines.end()));
+
+    Some((tour.id, tour.iteration, index, stop.file.clone(), lines))
 }

@@ -127,7 +127,7 @@ pub fn capture(
 }
 
 /// Is what happened to a file in an iteration.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     /// Is a file that appeared.
     Added,

@@ -14,8 +14,7 @@ use super::{ACCENT, SELECTION, column};
 use crate::deps::storage::DialogState;
 use crate::deps::tints::{Tint, Tints};
 use crate::diff::ShownLine;
-use crate::path::RelPath;
-use crate::review::screen::{Focus, Panel, Screen, View};
+use crate::review::screen::{Focus, Screen, View};
 use crate::syntax::{Kind, Piece};
 
 /// Is the column the text of the note of a stop starts at, past the pointer, the bar and
@@ -110,44 +109,13 @@ pub fn draw_lines(
 /// Returns the title of the column `width` wide: the path of the file, or the end of one too
 /// long, and what is shown of it.
 fn title(screen: &Screen, width: usize) -> String {
-    let titled = |path: &RelPath, what: &str| {
-        let path = end_of_path(&path.to_string(), width.saturating_sub(cells(what) + 3));
-        format!("{path} ({what})")
-    };
-    let view = match screen.view() {
-        View::Diff => "diff",
-        View::File => "file",
-    };
-
-    let title = match screen.panel() {
-        // The whole file at the end of the iteration of the tour.
-        Panel::Tours(_) => screen.selected_stop().map(|(tour, stop)| {
-            let at = screen
-                .iterations()
-                .number(tour.iteration)
-                .map_or_else(String::new, |number| format!(" at #{number}"));
-            titled(&stop.file, &format!("file{at}"))
-        }),
-        // The selected edit alone, or the iteration the dialog was started in.
-        Panel::Edits(_) => screen.selected_edit().and_then(|row| {
-            let of = if row.edit.is_some() {
-                " of the edit"
-            } else {
-                ""
-            };
-            Some(titled(&row.file?.path, &format!("{view}{of}")))
-        }),
-        Panel::Dialogs => screen.selected_file().map(|file| titled(&file.path, view)),
-    };
-
-    title.unwrap_or_else(|| {
-        match screen.panel() {
-            Panel::Tours(_) => "Tour",
-            Panel::Edits(_) => "Edit",
-            Panel::Dialogs => "Diff",
+    match screen.lines_title() {
+        (Some(path), what) => {
+            let path = end_of_path(&path.to_string(), width.saturating_sub(cells(&what) + 1));
+            format!("{path} {what}")
         }
-        .to_owned()
-    })
+        (None, what) => what,
+    }
 }
 
 /// Returns the shown lines in rows `width` wide, and which of the rows are under the cursor.

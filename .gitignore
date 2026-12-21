@@ -1,3 +1,5 @@
 .gloss/
 target/
+# Written by the build of Tauri.
+crates/gloss-gui/gen/
 .DS_Store

@@ -96,6 +96,32 @@ impl Tours {
         }
     }
 
+    /// Puts `walk` in the list on the tour `tour`; returns whether it was elsewhere. A tour that
+    /// is not in the list changes nothing.
+    pub fn select(&self, walk: &mut Walk, tour: TourId) -> bool {
+        if self.get(tour).is_none() {
+            return false;
+        }
+        let was = (walk.tour, walk.stop);
+        walk.tour = Some(tour);
+        walk.stop = None;
+
+        was != (walk.tour, walk.stop)
+    }
+
+    /// Moves `walk` to the stop at index `stop` of the tour `tour`; returns whether it was on
+    /// another one. Nothing changes when `walk` is not in that tour or it has no such stop.
+    pub fn go_to_stop(&self, walk: &mut Walk, tour: TourId, stop: usize) -> bool {
+        let there = self
+            .entered(walk)
+            .is_some_and(|entered| entered.id == tour && stop < entered.stops.len());
+        if !there {
+            return false;
+        }
+
+        walk.stop.replace(stop) != Some(stop)
+    }
+
     /// Takes `walk` from the list into the selected tour, on its first stop; returns whether it
     /// went in.
     pub fn enter(&self, walk: &mut Walk) -> bool {

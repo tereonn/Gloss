@@ -204,6 +204,18 @@ fn write(connection: &Connection, statements: &str) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
+/// Returns the version of the data in the database of `connection`: over the same connection it
+/// is another one once another connection has written there.
+///
+/// # Errors
+///
+/// Returns the error of the database.
+pub fn data_version(connection: &Connection) -> io::Result<i64> {
+    connection
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .map_err(io::Error::other)
+}
+
 /// Returns the version of the schema the database of `connection` is of.
 ///
 /// # Errors

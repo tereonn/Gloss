@@ -1,10 +1,10 @@
 //! Whether a later gloss is out: how often it is asked, and where the answer is remembered for
 //! the next runs.
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+use crate::cache_dir;
 use crate::deps::clock::Clock;
 use crate::deps::fs::Fs;
 use crate::deps::programs::Programs;
@@ -13,14 +13,7 @@ use crate::release::{self, Version};
 /// Is how long an answer is good for, in nanoseconds: a day.
 const GOOD_FOR_NS: i128 = 24 * 60 * 60 * 1_000_000_000;
 
-/// Is the directory of the answer in the home directory. It is not `.gloss`: that one would
-/// make the home directory a connected project.
-const CACHE_DIR: &str = if cfg!(windows) {
-    "AppData/Local/gloss"
-} else {
-    ".cache/gloss"
-};
-/// Is the file of the answer: when it was got, in nanoseconds, then the later version, if any.
+/// Is the file of the answer, in the directory of the cache: when it was got, in nanoseconds, then the later version, if any.
 const ANSWER_FILE: &str = "latest";
 
 /// Is the question whether a later gloss is out.
@@ -98,9 +91,4 @@ fn remember(fs: &impl Fs, now_ns: i128, later: Option<Version>) {
         &dir.join(ANSWER_FILE),
         format!("{now_ns}{later}\n").as_bytes(),
     );
-}
-
-/// Returns the directory of the answer; `None` when the home directory is not known.
-fn cache_dir(fs: &impl Fs) -> Option<PathBuf> {
-    Some(fs.home_dir().ok()?.join(CACHE_DIR))
 }

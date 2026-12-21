@@ -1,8 +1,12 @@
 //! The syntax of the command line: the names of the subcommands and flags, `clap`, the help.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
+
 use clap::Parser;
 use clap::builder::PossibleValuesParser;
 
+use crate::PROGRAM;
 use crate::agent::{self, Agent};
 
 /// Is what the person asked gloss to do.
@@ -11,6 +15,8 @@ pub enum Command {
     Init { agent: Option<Agent>, yes: bool },
     /// Is the review in the terminal.
     Review,
+    /// Is the review in the window, over `folder` as given; the current directory when `None`.
+    Gui { folder: Option<OsString> },
     /// Is choosing in the terminal which files gloss follows.
     Manager,
     /// Is disconnecting gloss from the project: `--yes` and `--forced` as given; `forced`
@@ -63,6 +69,9 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
         },
         // `gloss` alone is the review.
         Some(Subcommand::Review) | None => Command::Review,
+        Some(Subcommand::Gui(args)) => Command::Gui {
+            folder: args.folder.map(PathBuf::into_os_string),
+        },
         Some(Subcommand::Manager) => Command::Manager,
         Some(Subcommand::Remove(args)) => Command::Remove {
             yes: args.yes || args.forced,
@@ -88,7 +97,7 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
 ///
 /// Without a command, opens the review.
 #[derive(clap::Parser)]
-#[command(name = env!("CARGO_BIN_NAME"), version)]
+#[command(name = PROGRAM, version)]
 struct Cli {
     /// Is the command; `None` is the review.
     #[command(subcommand)]
@@ -102,6 +111,8 @@ enum Subcommand {
     Init(InitArgs),
     /// Review the agent's work in the terminal; the same as `gloss` alone.
     Review,
+    /// Review in a window; asks to download the window, gloss-gui, when it is not installed.
+    Gui(GuiArgs),
     /// Choose which files gloss follows, and delete files from its history.
     Manager,
     /// Disconnect gloss: remove its hooks and its directory with the whole history.
@@ -178,6 +189,13 @@ struct InitArgs {
     /// Register the agent's hooks without asking.
     #[arg(long)]
     yes: bool,
+}
+
+/// Is the arguments of `gloss gui`.
+#[derive(clap::Args)]
+struct GuiArgs {
+    /// Folder of the project; the current one when not given.
+    folder: Option<PathBuf>,
 }
 
 /// Is the arguments of `gloss remove`.

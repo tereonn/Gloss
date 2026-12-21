@@ -23,6 +23,8 @@ pub struct Window {
     selected: usize,
     /// Is the name of a new session being written; `None` while none is.
     naming: Option<String>,
+    /// Is the number of the input of the name: another one each time a name is started.
+    field: u64,
     /// Is whether the window asks to confirm deleting the selected session.
     confirming: bool,
 }
@@ -36,6 +38,7 @@ impl Window {
             list,
             selected,
             naming: None,
+            field: 0,
             confirming: false,
         }
     }
@@ -66,6 +69,11 @@ impl Window {
         self.naming.as_deref()
     }
 
+    /// Returns the number of the input of the name: it grows when a name is started.
+    pub fn field(&self) -> u64 {
+        self.field
+    }
+
     /// Returns whether the window asks to confirm deleting the selected session.
     pub fn confirming(&self) -> bool {
         self.confirming
@@ -76,9 +84,31 @@ impl Window {
         self.selected = list::stepped(self.selected, 1, self.list.len(), forward);
     }
 
+    /// Selects `session`, and stops writing a name or asking whether to delete; returns whether
+    /// it is in the list: nothing changes when it is not.
+    pub fn select(&mut self, session: SessionId) -> bool {
+        let Some(index) = self.list.iter().position(|other| other.id == session) else {
+            return false;
+        };
+        self.selected = index;
+        self.cancel();
+
+        true
+    }
+
     /// Starts writing the name of a new session.
     pub fn start_naming(&mut self) {
         self.naming = Some(String::new());
+        self.field += 1;
+        self.confirming = false;
+    }
+
+    /// Replaces the name being written with `name`, in one line.
+    pub fn set_name(&mut self, name: String) {
+        if let Some(naming) = self.naming.as_mut() {
+            *naming = name;
+            naming.retain(|c| c != '\n' && c != '\r');
+        }
     }
 
     /// Adds `c` to the name being written.

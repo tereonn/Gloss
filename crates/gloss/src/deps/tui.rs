@@ -25,20 +25,18 @@ use ratatui::{DefaultTerminal, Frame};
 use self::code::{LinesScroll, draw_lines, modal_code};
 use self::fit::{cells, end_of_path, short_name, spaced, wrapped};
 use super::tints::Tints;
-use crate::carry::Change;
-use crate::deps::storage::{
-    self, About, Author, ClosedIteration, DialogState, DiffOf, IterationId, Message,
-};
+use crate::deps::storage::{Author, DialogState, Tour};
 use crate::manager;
-use crate::path::RelPath;
-use crate::record::Status;
 use crate::review::edits::Edits;
-use crate::review::placed::{Origin, Placed};
-use crate::review::screen::{Entry, Focus, HELP, Key, Panel, Question, Quit, Screen};
+use crate::review::placed::Placed;
+use crate::review::screen::{
+    AgentButton, Entry, Focus, HELP, HELP_NOTE, Key, Panel, Question, Quit, Screen,
+};
 use crate::review::service::Doing;
 use crate::review::tours::Walk;
-use crate::target::Target;
-use crate::text;
+use crate::review::words::{
+    EditHead, NO_ITERATIONS, NO_MESSAGES, NO_TOURS, Part, PartKind, Said, Status, UNANSWERED,
+};
 
 /// Is the width of each side column, in cells.
 const SIDE_WIDTH: u16 = 32;
@@ -298,7 +296,7 @@ fn draw_permission(frame: &mut Frame, area: Rect, screen: &Screen) -> usize {
 }
 
 /// Draws the help on the keys over `area` when it is shown: the sections in two columns, each
-/// its title and then a row a key, the keys lined up.
+/// its title and then a row a key, the keys lined up, and under them what is said of all the keys.
 fn draw_help(frame: &mut Frame, area: Rect, screen: &Screen) {
     if !screen.help() {
         return;
@@ -315,7 +313,7 @@ fn draw_help(frame: &mut Frame, area: Rect, screen: &Screen) {
     let width = HELP
         .iter()
         .flat_map(|(_, rows)| rows.iter())
-        .map(|(keys, _)| keys.chars().count())
+        .map(|(_, keys, _)| keys.chars().count())
         .max()
         .unwrap_or(0);
     let mut lines: Vec<Line> = Vec::new();
@@ -326,30 +324,20 @@ fn draw_help(frame: &mut Frame, area: Rect, screen: &Screen) {
         if split.is_none() && (lines.len() + rows.len() + 1) * 2 > total {
             split = Some(lines.len());
         }
-        if !title.is_empty() {
-            lines.push(Line::from(title.fg(ACCENT).bold()));
-        }
-        for (keys, what) in *rows {
-            lines.push(if keys.is_empty() {
-                Line::from(what.dim())
-            } else {
-                Line::from(vec![format!("  {keys:<width$}  ").bold(), (*what).into()])
-            });
+        lines.push(Line::from(title.fg(ACCENT).bold()));
+        for (_, keys, what) in *rows {
+            let keys = format!("  {keys:<width$}  ").bold();
+            lines.push(Line::from(vec![keys, (*what).into()]));
         }
     }
     let split = split.unwrap_or(lines.len());
-    let right = lines.split_off(split);
+    let mut right = lines.split_off(split);
+    right.push(Line::from(HELP_NOTE.dim()));
 
     let [left_area, right_area] =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(inner);
     frame.render_widget(Paragraph::new(lines), left_area);
     frame.render_widget(Paragraph::new(right), right_area);
-}
-
-/// Returns how the reviewer sees the session named `name`; the one without a name is the
-/// whole history.
-fn session_label(name: Option<&str>) -> &str {
-    name.unwrap_or("all history")
 }
 
 /// Draws the open window of sessions over the middle of `area`: a row each, the active one
@@ -374,12 +362,11 @@ fn draw_sessions(frame: &mut Frame, area: Rect, screen: &Screen) {
         .iter()
         .map(|session| {
             let mark = if session.active { "●" } else { " " };
-            let since = match screen.iterations().number(session.mark) {
-                Some(number) => format!("  marked on #{number}"),
-                None => String::new(),
-            };
+            let since = screen
+                .mark_label(session)
+                .map_or_else(String::new, |label| format!("  {label}"));
             ListItem::new(Line::from(vec![
-                format!("{mark} {}", session_label(session.name.as_deref())).into(),
+                format!("{mark} {}", Screen::session_label(session.name.as_deref())).into(),
                 since.dim(),
             ]))
         })
@@ -395,18 +382,13 @@ fn draw_sessions(frame: &mut Frame, area: Rect, screen: &Screen) {
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(rows, list_area, &mut state);
 
-    let (title, text) = match (window.naming(), window.confirming()) {
+    let (title, text) = match (window.naming(), screen.sessions_question()) {
         (Some(name), _) => (
             "Name of the new session · empty: date and time".into(),
             Line::from(vec![name.into(), " ".reversed()]),
         ),
-        (None, true) => (
-            "Delete the session? Its mark only goes. y/n"
-                .fg(ACCENT)
-                .bold(),
-            Line::raw(""),
-        ),
-        (None, false) => (
+        (None, Some(question)) => (format!("{question} y/n").fg(ACCENT).bold(), Line::raw("")),
+        (None, None) => (
             Span::raw(""),
             Line::from("Enter switch · n new · d delete · Esc close".dim()),
         ),
@@ -427,35 +409,15 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tint
         return 0;
     };
     let area = area.inner(Margin::new(4, 2));
-    let title = match (modal.dialog(), modal.about(), screen.modal_about()) {
-        (Some(_), Some(DiffOf::Edit(_)), Some(about)) => format!(
-            "{} · {}",
-            modal.target(),
-            edit_label(
-                screen,
-                about.iteration,
-                &about.file.path,
-                modal.about_lines()
-            )
-        ),
-        (Some(_), Some(DiffOf::Iteration(iteration)), _) => format!(
-            "{} in {} · dialog from {}",
-            modal.target(),
-            number_label(screen, iteration),
-            span_label(screen, modal.span()).unwrap_or_else(|| "another iteration".to_owned())
-        ),
-        (Some(_), _, _) => modal.target().to_string(),
-        (None, _, _) => format!("new dialog on {}", modal.target()),
-    };
     let keys = if modal.editing().is_some() {
-        "Enter save · emptied, Enter deletes · Tab another · Esc drop the change"
-    } else if screen.modal_taken() {
-        "the agent is on this dialog · Enter send · Shift-Enter new line · Esc close"
+        "Enter save · emptied, Enter deletes · Tab another · Esc drop the change".to_owned()
+    } else if let Some(agent) = screen.modal_agent() {
+        format!("{agent} · Enter send · Shift-Enter new line · Esc close")
     } else {
-        "Enter send · Shift-Enter new line · Tab edit yours · Esc close"
+        "Enter send · Shift-Enter new line · Tab edit yours · Esc close".to_owned()
     };
     let block = Block::bordered()
-        .title(title)
+        .title(screen.modal_title().unwrap_or_default())
         .title_bottom(keys)
         .border_style(Style::new().fg(ACCENT));
     let inner = block.inner(area);
@@ -499,28 +461,13 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tint
     for entry in entries {
         match entry {
             Entry::Message(message) => {
+                let author = Screen::author_label(message.author);
                 let author = match message.author {
-                    Author::Reviewer => "Reviewer".fg(ACCENT).bold(),
-                    Author::Agent => "Agent".cyan().bold(),
+                    Author::Reviewer => author.fg(ACCENT).bold(),
+                    Author::Agent => author.cyan().bold(),
                 };
                 let mut head = Line::from(author);
-                let label = match &message.about {
-                    Some(About::Edit(edited)) => Some(edit_label(
-                        screen,
-                        edited.iteration,
-                        &edited.file.path,
-                        message.lines.as_ref(),
-                    )),
-                    Some(About::Iteration(iteration)) => {
-                        let number = number_label(screen, *iteration);
-                        Some(match &message.lines {
-                            Some(lines) => format!("in {number}: {lines}"),
-                            None => format!("in {number}"),
-                        })
-                    }
-                    None => None,
-                };
-                if let Some(label) = label {
+                if let Some(label) = screen.about_label(message) {
                     head.push_span(format!(" · {label}").dim());
                 }
                 if modal.editing() == Some(message.id) {
@@ -538,23 +485,16 @@ fn draw_modal(frame: &mut Frame, area: Rect, screen: &Screen, tints: Option<Tint
                 );
             }
             Entry::Unanswered(_) => {
-                feed.push((
-                    Line::from("Agent took it and did not answer".yellow().bold()),
-                    false,
-                ));
+                feed.push((Line::from(UNANSWERED.yellow().bold()), false));
             }
         }
         feed.push((Line::raw(""), false));
     }
     let hidden = draw_feed(frame, feed_area, feed, modal.scroll());
 
-    let input_title = match (modal.confirming(), modal.editing()) {
-        (Some(true), _) => "Delete the message and its whole dialog? y/n"
-            .fg(ACCENT)
-            .bold(),
-        (Some(false), _) => "Delete the message? y/n".fg(ACCENT).bold(),
-        (None, Some(_)) => "Editing your message".into(),
-        (None, None) => "Message".into(),
+    let input_title = match screen.modal_question() {
+        Some(question) => format!("{question} y/n").fg(ACCENT).bold(),
+        None => screen.modal_field().unwrap_or_default().into(),
     };
     let mut input_block = Block::bordered().title(input_title);
     // Right under the messages: the reviewer sees that these are not all of them.
@@ -607,21 +547,6 @@ fn draw_feed(frame: &mut Frame, area: Rect, feed: Vec<(Line<'_>, bool)>, up: usi
     hidden
 }
 
-/// Returns what names the file `path` of an edit of the agent in `iteration`, or `lines` of
-/// its diff when there are any.
-fn edit_label(
-    screen: &Screen,
-    iteration: IterationId,
-    path: &RelPath,
-    lines: Option<&Target>,
-) -> String {
-    let place = lines.map_or_else(|| path.to_string(), ToString::to_string);
-    match screen.iterations().number(iteration) {
-        Some(number) => format!("on the edit in #{number}: {place}"),
-        None => format!("on the edit of {place}"),
-    }
-}
-
 /// Returns `paragraph` scrolled so that its last row is in sight when its lines are wrapped to
 /// `width` and `height` rows are shown.
 fn scrolled_to_end(paragraph: Paragraph<'_>, width: u16, height: u16) -> Paragraph<'_> {
@@ -642,19 +567,11 @@ fn draw_dialogs(frame: &mut Frame, area: Rect, screen: &Screen) {
         Panel::Dialogs => {}
     }
     let focused = screen.focus() == Focus::Messages;
-    let title = if screen.dialogs().show_closed() {
-        "Messages (all)"
-    } else {
-        "Messages (open)"
-    };
-    let block = column(title, focused);
+    let title = screen.panel_title();
+    let block = column(&title, focused);
     let dialogs = screen.dialogs().list();
     if dialogs.is_empty() {
-        let empty = list(
-            [ListItem::new("no messages yet".dim())],
-            block,
-            Style::new(),
-        );
+        let empty = list([ListItem::new(NO_MESSAGES.dim())], block, Style::new());
         frame.render_widget(empty, area);
         return;
     }
@@ -681,42 +598,43 @@ fn draw_dialogs(frame: &mut Frame, area: Rect, screen: &Screen) {
 /// for the origin, of the answer that closed an edit, or that the agent did not answer. Under
 /// it go its files, a row each, with the status and the path.
 fn draw_edits(frame: &mut Frame, area: Rect, screen: &Screen, edits: &Edits) {
-    let title = format!("Edits of dialog {}", edits.dialog());
+    let title = screen.panel_title();
     let block = column(&title, screen.focus() == Focus::Messages).title_bottom("t back");
 
-    let rows = screen.edit_rows();
-    let items: Vec<ListItem> = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let first_line =
-                |message: &Message| message.text.lines().next().unwrap_or_default().to_owned();
-            let mut file = vec![row.file.map_or_else(
-                || Line::from("   no file changed".dim()),
-                |file| Line::from(format!("   {} {}", status_letter(file.status), file.path)),
-            )];
-            file.extend(row.replies.iter().map(|reply| {
-                Line::from(format!("     Reviewer: {}", first_line(reply)).fg(ACCENT))
-            }));
-            let same_edit = index > 0
-                && row.edit.map(|edit| edit.id) == rows[index - 1].edit.map(|edit| edit.id);
-            if same_edit {
-                return ListItem::new(file);
+    let items: Vec<ListItem> = screen
+        .edits_words()
+        .into_iter()
+        .map(|row| {
+            let mut lines = Vec::new();
+            if let Some(EditHead { span, said, words }) = row.head {
+                let place = span.unwrap_or_else(|| "  ".to_owned());
+                let words = match said {
+                    Said::Reviewer => words.fg(ACCENT),
+                    Said::Agent => words.cyan(),
+                    Said::Nobody => words.yellow(),
+                };
+                lines.push(Line::from(vec![format!("{place} ").into(), words]));
             }
-
-            let place = span_label(screen, row.span).unwrap_or_else(|| "  ".to_owned());
-            let said = match (row.edit, row.message) {
-                (None, Some(message)) => format!("Reviewer: {}", first_line(message)).fg(ACCENT),
-                (Some(_), Some(message)) => format!("Agent: {}", first_line(message)).cyan(),
-                (_, None) => "no answer".yellow(),
-            };
-            let mut lines = vec![Line::from(vec![format!("{place} ").into(), said])];
-            lines.extend(file);
+            let file = format!("   {}", row.file);
+            lines.push(if row.changed {
+                Line::from(file)
+            } else {
+                Line::from(file.dim())
+            });
+            lines.extend(
+                row.replies
+                    .iter()
+                    .map(|reply| Line::from(format!("     {reply}").fg(ACCENT))),
+            );
             ListItem::new(lines)
         })
         .collect();
     let list = list(items, block, highlight(screen.focus() == Focus::Messages));
-    let mut state = ListState::default().with_selected(Some(edits.row()));
+    let selected = screen
+        .dialogs()
+        .get(edits.dialog())
+        .map_or(0, |placed| edits.row(&placed.dialog));
+    let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -733,11 +651,11 @@ fn draw_tours(frame: &mut Frame, area: Rect, screen: &Screen, walk: &Walk) {
     let width = usize::from(area.width.saturating_sub(3));
     let focused = screen.focus() == Focus::Messages;
     let tours = screen.tours();
+    let title = screen.panel_title();
     let Some(tour) = tours.entered(walk) else {
-        let title = format!("Tours ({})", tours.list().len());
         let block = column(&title, focused).title_bottom("Enter open · d delete · T back");
         if tours.list().is_empty() {
-            let empty = list([ListItem::new("no tours yet".dim())], block, Style::new());
+            let empty = list([ListItem::new(NO_TOURS.dim())], block, Style::new());
             frame.render_widget(empty, area);
             return;
         }
@@ -746,14 +664,8 @@ fn draw_tours(frame: &mut Frame, area: Rect, screen: &Screen, walk: &Walk) {
             .iter()
             .map(|tour| {
                 let mut lines = tour_head(screen, tour, width);
-                let count = tour.stops.len();
-                let what = match (tour.list, count) {
-                    (true, 1) => "place",
-                    (true, _) => "places",
-                    (false, 1) => "stop",
-                    (false, _) => "stops",
-                };
-                lines.push(Line::from(format!("  {count} {what}").dim()));
+                let count = Screen::count_label(tour);
+                lines.push(Line::from(format!("  {count}").dim()));
                 ListItem::new(lines)
             })
             .collect();
@@ -763,7 +675,7 @@ fn draw_tours(frame: &mut Frame, area: Rect, screen: &Screen, walk: &Walk) {
         return;
     };
 
-    let block = column("Tour", focused).title_bottom("Esc tours · d delete · T back");
+    let block = column(&title, focused).title_bottom("Esc tours · d delete · T back");
     // The question heads the tour; the stops are the rows under it.
     let mut rows = vec![tour_head(screen, tour, width)];
     let selected = tours.stop_index(walk).map_or(0, |index| index + 1);
@@ -773,13 +685,7 @@ fn draw_tours(frame: &mut Frame, area: Rect, screen: &Screen, walk: &Walk) {
         } else {
             format!("{:>3}.", index + 1)
         };
-        let place = match &stop.lines {
-            Some(lines) if lines.start() == lines.end() => {
-                format!("{}:{}", stop.file, lines.start())
-            }
-            Some(lines) => format!("{}:{}-{}", stop.file, lines.start(), lines.end()),
-            None => stop.file.to_string(),
-        };
+        let place = Screen::stop_label(stop);
         let mut lines = vec![Line::from(format!("{lead} {place}"))];
         if let Some(note) = &stop.note {
             let indent = 5;
@@ -834,7 +740,7 @@ fn with_next(
 
 /// Returns the head of `tour` in a column `width` wide: `new` while the reviewer has not opened
 /// it, its iteration and its question, which wraps under its own start.
-fn tour_head<'a>(screen: &Screen, tour: &'a storage::Tour, width: usize) -> Vec<Line<'a>> {
+fn tour_head<'a>(screen: &Screen, tour: &'a Tour, width: usize) -> Vec<Line<'a>> {
     let mut head = Vec::new();
     if !tour.opened {
         head.push("new ".fg(ACCENT));
@@ -863,48 +769,17 @@ fn dialog_item<'a>(screen: &Screen, placed: &'a Placed) -> ListItem<'a> {
     let first = dialog
         .messages
         .first()
-        .and_then(|message| message.text.lines().next())
+        .map(Screen::first_line)
         .unwrap_or_default();
 
     let mut lines = vec![Line::from(format!("{icon} {}  ({count})", placed.target))];
     // On a line of its own: the column is narrow.
-    let from =
-        span_label(screen, dialog.data.span()).unwrap_or_else(|| "another iteration".to_owned());
-    match &placed.origin {
-        Origin::Own => {}
-        Origin::Range => lines.push(Line::from(format!("  from {from}").italic())),
-        Origin::Carried(carried) => {
-            let change = match carried.change {
-                Change::Rewritten => "rewritten",
-                Change::Removed => "removed",
-            };
-            lines.push(Line::from(format!("  from {from}, {change}").italic()));
-        }
+    if let Some(from) = screen.origin_label(placed) {
+        lines.push(Line::from(format!("  {from}").italic()));
     }
     lines.push(Line::from(format!("  {first}").dim()));
 
     ListItem::new(lines)
-}
-
-/// Returns how the reviewer sees `span`: `#N` for one iteration, `#A..#B` for a range; `None`
-/// when an end is not shown.
-fn span_label(screen: &Screen, span: storage::Span) -> Option<String> {
-    let first = screen.iterations().number(span.first)?;
-    let last = screen.iterations().number(span.last)?;
-
-    Some(if first == last {
-        format!("#{last}")
-    } else {
-        format!("#{first}..#{last}")
-    })
-}
-
-/// Returns how the reviewer sees `iteration`: its number, or a word when it is not shown.
-fn number_label(screen: &Screen, iteration: IterationId) -> String {
-    screen.iterations().number(iteration).map_or_else(
-        || "another iteration".to_owned(),
-        |number| format!("#{number}"),
-    )
 }
 
 /// Draws the list of iterations in `area`: a row each, with its number, how many of the files
@@ -917,14 +792,6 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
     /// Is how many digits a number has room for at least: a short list does not shift with
     /// every tenth iteration.
     const DIGITS: usize = 3;
-    let files_words = |iteration: &ClosedIteration| {
-        let noun = if iteration.files == 1 {
-            "file"
-        } else {
-            "files"
-        };
-        format!("{}/{} {noun}", iteration.reviewed, iteration.files)
-    };
 
     // The rows of a selected range are marked as the selected lines are: they make one diff.
     let iterations = screen.iterations();
@@ -932,7 +799,7 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
     let files_width = iterations
         .list()
         .iter()
-        .map(|iteration| files_words(iteration).len())
+        .map(|iteration| Screen::files_label(iteration).len())
         .max()
         .unwrap_or(0)
         .min(FILES_WIDTH);
@@ -958,7 +825,7 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
                     let item = ListItem::new(format!(
                         "#{:<digits$} {check} {:<files_width$}  {} open",
                         iteration.number,
-                        files_words(iteration),
+                        Screen::files_label(iteration),
                         iteration.open_dialogs
                     ));
                     if range.as_ref().is_some_and(|rows| rows.contains(&index)) {
@@ -971,7 +838,8 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
         .collect();
 
     let focused = screen.focus() == Focus::Iterations;
-    let title = format!("Iterations · {}", session_label(screen.session_name()));
+    let session = Screen::session_label(screen.session_name());
+    let title = format!("Iterations · {session}");
     let keys = if range.is_some() {
         "Esc drop range · s sessions"
     } else {
@@ -984,7 +852,7 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
     if iterations.list().is_empty() {
         let empty = items
             .into_iter()
-            .chain([ListItem::new("no iterations yet".dim())]);
+            .chain([ListItem::new(NO_ITERATIONS.dim())]);
         frame.render_widget(list(empty, block, Style::new()), area);
         return;
     }
@@ -995,52 +863,39 @@ fn draw_iterations(frame: &mut Frame, area: Rect, screen: &Screen) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-/// Returns what takes the place of the status line: the question that stands, otherwise the
-/// notice the reviewer has not put away.
+/// Returns what takes the place of the status line, with its keys: the question that stands,
+/// otherwise the notice the reviewer has not put away.
 fn status_words(screen: &Screen) -> Option<String> {
-    screen
-        .question()
-        .and_then(|question| question_words(screen, question))
-        .or_else(|| screen.notice().map(|notice| format!("{notice} · Esc")))
+    match screen.status() {
+        Status::Question(question, words) => {
+            let keys = question_keys(screen, question);
+            Some(format!("{words} {keys}"))
+        }
+        Status::Notice(notice) => Some(format!("{notice} · Esc")),
+        Status::Parts(_) => None,
+    }
 }
 
-/// Returns the words of `question`; `None` when what it is about is gone.
-fn question_words(screen: &Screen, question: Question) -> Option<String> {
-    Some(match question {
-        Question::Leave(key) => {
-            let key = match key {
-                Quit::Q => "q",
-                Quit::Escape => "Esc",
-            };
-            let agent = if screen.service() == Doing::Nothing {
-                ""
-            } else {
-                " The agent at work is stopped then."
-            };
-            format!("Leave the review?{agent} {key} again to leave, any other key to stay")
-        }
-        Question::DeleteTour(tour) => format!(
-            "Delete the tour \"{}\"? y to delete, any other key to keep",
-            screen.tours().get(tour)?.question
-        ),
+/// Returns the keys that answer `question`.
+fn question_keys(screen: &Screen, question: Question) -> &'static str {
+    match question {
+        Question::Leave(Quit::Q) => "q again to leave, any other key to stay",
+        Question::Leave(Quit::Escape | Quit::Window) => "Esc again to leave, any other key to stay",
+        Question::DeleteTour(_) => "y to delete, any other key to keep",
         Question::StopAgent if screen.service() == Doing::Stopping => {
-            "The agent is stopping. End it without waiting? y to end, any other key to wait"
-                .to_owned()
+            "y to end, any other key to wait"
         }
-        Question::StopAgent => "Stop the agent? y to stop, any other key to let it work".to_owned(),
-        Question::Abandon => {
-            "An agent has not ended its turn. If it was interrupted, y closes its iteration \
-             and sends the dialogs; if it is at work, any other key and wait"
-                .to_owned()
+        Question::StopAgent => "y to stop, any other key to let it work",
+        Question::Abandon(_) => {
+            "If it was interrupted, y closes its iteration and sends the dialogs; if it is at \
+             work, any other key and wait"
         }
-    })
+    }
 }
 
 /// Draws the status line in `area`: `words`, a question or a notice by rows, when there are
-/// any. Otherwise that the agent asks something or that dialogs wait for it, the new tours, how
-/// much the history holds, as "1 234 files · 12 ignored · db 64 KB", empty before the first
-/// look at the database, then the later version of gloss when one is out, and on the right the
-/// key of the help while it is not shown.
+/// any. Otherwise the parts of [`Screen::status`] with their keys, none before the first look at
+/// the database, and on the right the key of the help while it is not shown.
 fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen, words: Vec<String>) {
     if !words.is_empty() {
         let rows: Vec<Line> = words
@@ -1050,61 +905,37 @@ fn draw_status(frame: &mut Frame, area: Rect, screen: &Screen, words: Vec<String
         frame.render_widget(Paragraph::new(rows), area);
         return;
     }
-    let mut spans = Vec::new();
-    if screen.permission().is_some() {
-        spans.push(" The agent asks whether it may do something — a ·".fg(ACCENT));
-    } else if screen.service() == Doing::Nothing && !screen.waiting().is_empty() {
-        let wait = text::dialogs_wait(screen.waiting().len());
-        spans.push(format!(" {wait} — a sends to the agent ·").fg(ACCENT));
+    if let Status::Parts(parts) = screen.status() {
+        let spans = parts.into_iter().map(|Part { kind, words }| match kind {
+            PartKind::Asks => format!(" {words} — a ·").fg(ACCENT),
+            PartKind::Waiting => format!(" {words} — a sends to the agent ·").fg(ACCENT),
+            PartKind::NewTours => format!(" ▶ {words} — T ·").fg(ACCENT),
+            PartKind::Footprint => format!(" {words}").dim(),
+            PartKind::Later => format!(" · {words} · gloss update").fg(ACCENT),
+        });
+        frame.render_widget(Paragraph::new(spans.collect::<Line>()), area);
     }
-    let new = screen.tours().unopened();
-    if new > 0 {
-        let tours = if new == 1 { "tour" } else { "tours" };
-        spans.push(format!(" ▶ {new} new {tours} — T ·").fg(ACCENT));
-    }
-    if let Some(footprint) = screen.footprint() {
-        spans.push(
-            format!(
-                " {} files · {} ignored · db {}",
-                text::grouped(footprint.tracked),
-                text::grouped(footprint.ignored),
-                text::bytes(footprint.bytes)
-            )
-            .dim(),
-        );
-    }
-    if let Some(later) = screen.later() {
-        spans.push(format!(" · {later} available · gloss update").fg(ACCENT));
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
     if !screen.help() {
         frame.render_widget(Line::from("? help ".dim()).right_aligned(), area);
     }
 }
 
-/// Returns the row of the agent's state: working, or on the dialog it took, and of the agent
-/// gloss started, that it starts, asks something or stops, with a spinner that steps with each
-/// look at the database; `None` when no agent is in its turn. The words say no more than is
-/// known. It is laid out as the row of the iteration it becomes: the spinner in place of the
-/// number, which takes `digits`, the words where the files are.
+/// Returns the row of what the agent is doing, with a spinner that steps with each look at the
+/// database; `None` when no agent is in its turn. It is laid out as the row of the iteration it
+/// becomes: the spinner in place of the number, which takes `digits`, the words where the files
+/// are.
 fn agent_row(screen: &Screen, digits: usize) -> Option<ListItem<'static>> {
     const FRAMES: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
-    let words = match (screen.service(), screen.taken()) {
-        (Doing::Stopping, _) => "agent stopping".to_owned(),
-        (Doing::Working, _) if screen.permission().is_some() => "agent asks — a".to_owned(),
-        (Doing::Working, _) if !screen.working() => "agent starting".to_owned(),
-        (Doing::Nothing, _) if !screen.working() => return None,
-        (_, Some(dialog)) => format!("agent on dialog {dialog}"),
-        (_, None) => "agent working".to_owned(),
-    };
+    let words = screen.agent_words()?;
+    let asks = screen.agent_button() == AgentButton::Answer;
+    let key = if asks { " — a" } else { "" };
     let spinner = FRAMES[screen.looks() % FRAMES.len()];
 
     // The spinner stands under the `#` and the number; the check of an iteration stays empty.
     let number_width = 1 + digits;
 
     Some(ListItem::new(
-        format!("{spinner:<number_width$}   {words}").fg(ACCENT),
+        format!("{spinner:<number_width$}   {words}{key}").fg(ACCENT),
     ))
 }
 
@@ -1164,7 +995,7 @@ fn draw_files(frame: &mut Frame, area: Rect, screen: &Screen) {
                 Span::raw(format!(
                     "{} {} {name}{}",
                     reviewed_mark(screen.is_reviewed(&file.path)),
-                    status_letter(file.status),
+                    Screen::status_letter(file.status),
                     " ".repeat(gap)
                 )),
                 dir.dim(),
@@ -1225,16 +1056,5 @@ fn highlight(focused: bool) -> Style {
         Style::new().add_modifier(Modifier::REVERSED)
     } else {
         Style::new().add_modifier(Modifier::BOLD)
-    }
-}
-
-/// Returns the letter of `status`, as git shows it where it can.
-fn status_letter(status: Status) -> char {
-    match status {
-        Status::Added => 'A',
-        Status::Modified => 'M',
-        Status::Deleted => 'D',
-        Status::Ignored => 'I',
-        Status::Unignored => 'U',
     }
 }

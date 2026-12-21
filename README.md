@@ -51,9 +51,9 @@ Open a new terminal afterwards. Both scripts install the latest release and
 check its SHA-256; set `GLOSS_VERSION` (e.g. `v0.1.0`) for another one, or
 `GLOSS_INSTALL_DIR` for another directory.
 
-To update, run `gloss update`: it replaces itself with the latest release.
-The review asks GitHub once a day whether there is one, and says so in the
-status line.
+To update, run `gloss update`: it replaces itself, and the window when it is
+installed, with the latest release. The review asks GitHub once a day whether
+there is one, and says so in the status line.
 
 Ready builds are for Linux x86_64, Windows x86_64 and macOS on Apple Silicon;
 they are also on the [Releases](https://github.com/tereonn/Gloss/releases)
@@ -62,6 +62,27 @@ page. Anywhere else, build from source with Rust:
 ```bash
 cargo install --locked --git https://github.com/tereonn/Gloss gloss
 ```
+
+### The window
+
+`gloss gui` opens the review in a window instead of the terminal. The first
+time, it offers to download the window, `gloss-gui`, of the same version as
+gloss from the releases, checks its SHA-256 and puts it next to `gloss`;
+`gloss update` then updates both. Run it from a terminal: the window finds the
+agent in its `PATH`. The terminal is free again at once, and the window stays
+open when the terminal is closed. `gloss gui <folder>` opens another project.
+What the window says once it is open goes to `~/.cache/gloss/gui.log`
+(`%USERPROFILE%\AppData\Local\gloss\gui.log` on Windows).
+
+On Linux the window needs WebKitGTK 4.1: `sudo apt install libwebkit2gtk-4.1-0`
+on Ubuntu and Debian, `sudo dnf install webkit2gtk4.1` on Fedora. On Windows it
+needs WebView2, which comes with Windows 11 and current Windows 10; otherwise
+install it from https://developer.microsoft.com/microsoft-edge/webview2/.
+
+Ready builds of the window are for the same systems as gloss. Anywhere else,
+build it from a clone: `npm ci && npm run build` in `crates/gloss-gui/web`,
+then `cargo build --release --locked -p gloss-gui`, and put
+`target/release/gloss-gui` next to `gloss`.
 
 ## Quick start
 

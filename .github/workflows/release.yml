@@ -1,5 +1,12 @@
-# Builds gloss for Linux, Windows and macOS when a version tag is pushed (`v0.1.0`), and
-# attaches the archives with their SHA-256 sums to a GitHub release of that tag.
+# Builds gloss and its window, gloss-gui, for Linux, Windows and macOS when a version tag is
+# pushed (`v0.1.0`), and attaches the archives with their SHA-256 sums to a GitHub release of
+# that tag: of each system the window first, then gloss. The review and `gloss update` take a
+# system as ready by the archive of gloss, so the window is there by then; `gloss gui` looks for
+# the archive of the window itself.
+#
+# Run by hand ("Run workflow", on any branch), it builds the same and keeps the archives as the
+# artifacts of the run, named as in the release; no release or tag is touched. That is the way
+# to try the build before a tag.
 #
 # Where the release goes: this repository; or, when the repository variable RELEASE_REPO is
 # set (`owner/name`), that one, e.g. a public repository for downloads while this one stays
@@ -14,6 +21,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -23,20 +31,36 @@ env:
   TAG: ${{ github.ref_name }}
 
 jobs:
+  # The tag the archives are named by: `v` and the version of the crate, on a tag and by hand.
+  version:
+    name: Take the version of the crate
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "gloss") | .version')
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
   release:
     name: Create the release
+    needs: version
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      VERSION_TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Check that the tag is the version of the crate
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "gloss") | .version')
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::tag $TAG is not the version of gloss in Cargo.toml (v$version)"
+          if [ "$TAG" != "$VERSION_TAG" ]; then
+            echo "::error::tag $TAG is not the version of gloss in Cargo.toml ($VERSION_TAG)"
             exit 1
           fi
 
@@ -57,12 +81,18 @@ jobs:
 
   build:
     name: Build for ${{ matrix.target }}
-    needs: release
+    needs: [version, release]
+    # On a tag, only after the release is made; by hand, the release is skipped.
+    if: >-
+      !cancelled() && needs.version.result == 'success' && (needs.release.result == 'success'
+      || (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped'))
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # The oldest Ubuntu at hand: what is built on a newer system asks for its newer glibc
+          # and WebKitGTK.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -71,11 +101,31 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      # On a tag it is the tag: the release has checked that.
+      TAG: ${{ needs.version.outputs.tag }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v5
+
+      # What the crates of the window link to; WebView2 and WebKit come with Windows and macOS.
+      - name: Install the libraries of the window
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libdbus-1-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: crates/gloss-gui/web/.nvmrc
+
+      # The build of the window refuses a page that is not built.
+      - name: Build the page of the window
+        working-directory: crates/gloss-gui/web
+        run: |
+          npm ci
+          npm run build
 
       - name: Install Rust
         run: |
@@ -83,25 +133,48 @@ jobs:
           rustup default stable
 
       - name: Build
-        run: cargo build --release --locked -p gloss --target ${{ matrix.target }}
+        run: cargo build --release --locked -p gloss -p gloss-gui --target ${{ matrix.target }}
 
+      # Names the archive of each program in GUI_ARCHIVE and GLOSS_ARCHIVE for the steps after.
       - name: Pack
         run: |
           dir=target/${{ matrix.target }}/release
-          name=gloss-$TAG-${{ matrix.target }}
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            archive=$name.zip
-            (cd "$dir" && 7z a "$GITHUB_WORKSPACE/$archive" gloss.exe >/dev/null)
-          else
-            archive=$name.tar.gz
-            tar -czf "$archive" -C "$dir" gloss
-          fi
-          if command -v sha256sum >/dev/null; then
-            sha256sum "$archive" > "$archive.sha256"
-          else
-            shasum -a 256 "$archive" > "$archive.sha256"
-          fi
-          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+          pack() {
+            name=$1-$TAG-${{ matrix.target }}
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              archive=$name.zip
+              (cd "$dir" && 7z a "$GITHUB_WORKSPACE/$archive" "$1.exe" >/dev/null)
+            else
+              archive=$name.tar.gz
+              tar -czf "$archive" -C "$dir" "$1"
+            fi
+            if command -v sha256sum >/dev/null; then
+              sha256sum "$archive" > "$archive.sha256"
+            else
+              shasum -a 256 "$archive" > "$archive.sha256"
+            fi
+            echo "$2=$archive" >> "$GITHUB_ENV"
+          }
+          pack gloss-gui GUI_ARCHIVE
+          pack gloss GLOSS_ARCHIVE
 
+      # Two calls: gh does not promise the order of the files of one.
       - name: Upload to the release
-        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --repo "$RELEASE_REPO" --clobber
+        if: github.event_name == 'push'
+        run: |
+          gh release upload "$TAG" "$GUI_ARCHIVE" "$GUI_ARCHIVE.sha256" \
+            --repo "$RELEASE_REPO" --clobber
+          gh release upload "$TAG" "$GLOSS_ARCHIVE" "$GLOSS_ARCHIVE.sha256" \
+            --repo "$RELEASE_REPO" --clobber
+
+      - name: Keep the archives of the run
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gloss-${{ matrix.target }}
+          path: |
+            ${{ env.GUI_ARCHIVE }}
+            ${{ env.GUI_ARCHIVE }}.sha256
+            ${{ env.GLOSS_ARCHIVE }}
+            ${{ env.GLOSS_ARCHIVE }}.sha256
+          if-no-files-found: error

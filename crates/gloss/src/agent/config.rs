@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::{Agent, HOOK_EVENTS, HOOK_SUBCOMMAND};
+use crate::PROGRAM;
 use crate::deps::fs::Fs;
 
 /// Is the key of the hooks in the configuration, both of the whole section and of an entry.
@@ -28,7 +29,7 @@ pub struct Hook {
 
 /// Returns the command every hook of gloss calls: the binary and the subcommand of hooks.
 fn hook_command() -> String {
-    format!("{} {HOOK_SUBCOMMAND}", env!("CARGO_BIN_NAME"))
+    format!("{PROGRAM} {HOOK_SUBCOMMAND}")
 }
 
 /// Is what gloss registers with an agent: the configuration file and the hooks.

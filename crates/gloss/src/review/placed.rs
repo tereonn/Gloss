@@ -8,8 +8,8 @@ use std::ops::RangeInclusive;
 
 use super::lines::Lines;
 use super::list::moved;
-use crate::carry::Carried;
-use crate::deps::storage::{Dialog, DialogId, DialogState, Versions};
+use crate::carry::{Carried, Change};
+use crate::deps::storage::{Dialog, DialogId, DialogState, MessageId, Versions};
 use crate::diff;
 use crate::path::RelPath;
 use crate::target::{Side, Target};
@@ -79,6 +79,18 @@ impl Placed {
         (!gone).then_some(&self.target)
     }
 
+    /// Returns whether the dialog was carried into the diff with some of its lines removed there,
+    /// nothing in their place.
+    pub fn is_removed(&self) -> bool {
+        matches!(
+            &self.origin,
+            Origin::Carried(Carried {
+                change: Change::Removed,
+                ..
+            })
+        )
+    }
+
     /// Returns the lines of the dialog among `lines`, those of `file`; `None` when it is on
     /// another file or they do not show it.
     pub fn among(&self, file: &RelPath, lines: &Lines) -> Option<RangeInclusive<usize>> {
@@ -118,6 +130,18 @@ impl Dialogs {
     /// Returns the dialog `id`, listed or not.
     pub fn get(&self, id: DialogId) -> Option<&Placed> {
         self.all.iter().find(|placed| placed.dialog.data.id == id)
+    }
+
+    /// Returns the dialog that holds `message`, listed or not.
+    pub fn holding(&self, message: MessageId) -> Option<&Placed> {
+        self.all
+            .iter()
+            .find(|placed| placed.dialog.messages.iter().any(|held| held.id == message))
+    }
+
+    /// Returns whether the dialog `id` is listed.
+    pub fn is_listed(&self, id: DialogId) -> bool {
+        self.row(id).is_some()
     }
 
     /// Returns whether the closed dialogs are listed.
@@ -165,6 +189,20 @@ impl Dialogs {
         self.list()
             .into_iter()
             .filter_map(|placed| Some((placed, placed.among(file, lines)?)))
+            .collect()
+    }
+
+    /// Returns all the dialogs of `file`, listed or not, in the order of the list, each with its
+    /// lines among `lines`, those of `file`, or `None` when they do not show it.
+    pub fn all_on(
+        &self,
+        file: &RelPath,
+        lines: &Lines,
+    ) -> Vec<(&Placed, Option<RangeInclusive<usize>>)> {
+        self.all
+            .iter()
+            .filter(|placed| placed.target.file == *file)
+            .map(|placed| (placed, placed.among(file, lines)))
             .collect()
     }
 

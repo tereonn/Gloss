@@ -3,6 +3,29 @@
 <!-- The section of a version is the text of its GitHub release: the heading is the version
 alone, and a paragraph or a list item takes one line, since GitHub breaks lines there. -->
 
+## 0.5.0
+
+The history of 0.4 is read as it is: there is nothing to do before you update from it.
+
+### New
+
+- `gloss gui` opens the review in a window. The first time, it offers to download the window, `gloss-gui`, of the same version as gloss, checks its SHA-256 and puts it next to `gloss`. The terminal is free again at once, and the window stays open when the terminal is closed. On Linux the window needs WebKitGTK 4.1, on Windows WebView2. See [the README](https://github.com/tereonn/Gloss#the-window).
+- `gloss update` updates the window too, when it is installed.
+
+### Changed
+
+- An open review shows at once what another review, the window or `gloss comment` wrote to the history: new and edited messages, closed dialogs, reviewed files. The cursor and the open dialog stay where they were.
+- When another window switches to another session, the review switches too and says so.
+- `gloss manager` shows the progress of a deletion from its start.
+
+### Fixed
+
+- A message that cannot be written, because its dialog, its file or the message itself was deleted or changed in another window, is no longer lost: the review says so and opens its window again with your text.
+- Editing or deleting a message of yours can no longer change another message, written after yours was deleted.
+- `y` to the question about an agent that has not ended its turn closes only the iteration it asked about, not one opened since.
+- Marking a file reviewed that is no longer in the iteration no longer counts it in "n/m files".
+- When `gloss update` cannot replace gloss, as on Windows while a review is open, it says to close every gloss window and review, and that nothing was changed.
+
 ## 0.4.0
 
 The history of 0.3 is read as it is: there is nothing to do before you update from it.

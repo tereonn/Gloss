@@ -1,6 +1,6 @@
 [package]
 name = "gloss"
-version = "0.4.0"
+version.workspace = true
 edition = "2024"
 description = "Code review for AI coding agents, in the terminal"
 license = "MIT"
@@ -19,6 +19,10 @@ serde_json ={ version = "1.0", features = ["preserve_order"] }
 # `regex-fancy`: a regex engine in Rust instead of the C Oniguruma.
 syntect ={ version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 terminal-colorsaurus = "1"
+
+[target.'cfg(unix)'.dependencies]
+# `setsid`: the window `gloss gui` starts lives apart from the terminal; std has it unstable.
+libc = "0.2"
 
 # `build.rs` puts the grammars together.
 [build-dependencies]

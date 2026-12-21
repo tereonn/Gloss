@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>gloss</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <div id="app">
+      <header id="top" data-tauri-drag-region></header>
+      <div id="review">
+        <section id="iterations" class="column" data-column="iterations"></section>
+        <section id="files" class="column" data-column="files"></section>
+        <section id="lines" class="column" data-column="lines"></section>
+        <section id="right" class="column" data-column="right"></section>
+        <div class="edge" data-edge="left"></div>
+        <div class="edge" data-edge="right"></div>
+        <div class="edge" data-edge="files"></div>
+      </div>
+      <div id="manager" hidden></div>
+      <footer id="status"></footer>
+      <div id="popup" hidden></div>
+      <div id="help" hidden></div>
+      <div id="wait" class="whole">Opening…</div>
+      <div id="sheet" class="whole" hidden></div>
+      <div id="error" class="whole" hidden></div>
+    </div>
+  </body>
+</html>

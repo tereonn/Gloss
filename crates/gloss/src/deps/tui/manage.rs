@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 
 use super::fit::{cells, short_name, wrapped};
 use super::{ACCENT, highlight};
-use crate::manager::screen::{Button, Screen};
+use crate::manager::screen::{Button, Mark, Screen};
 use crate::manager::tree::{Node, Row};
 use crate::text;
 
@@ -46,13 +46,8 @@ pub fn draw_manager(frame: &mut Frame, screen: &Screen, deleting: Option<(usize,
         .collect();
     frame.render_widget(Paragraph::new(below), bottom);
 
-    let totals = screen.tree().totals();
     let block = Block::bordered()
-        .title(format!(
-            "gloss follows {} of {} files",
-            text::grouped(totals.followed),
-            text::grouped(totals.files)
-        ))
+        .title(screen.title())
         .title_bottom(LEGEND)
         .border_style(Style::new().fg(ACCENT));
     let inner = block.inner(area);
@@ -83,16 +78,16 @@ pub fn draw_manager(frame: &mut Frame, screen: &Screen, deleting: Option<(usize,
         .skip(first)
         .take(height)
         .map(|(index, row)| {
-            let node = screen.tree().node(row.node);
-            let name = name_column(node, row, name_width);
+            let mark = screen.mark(row.node);
+            let name = name_column(screen.tree().node(row.node), mark, row, name_width);
             let line = Line::from(vec![
                 Span::raw(format!(" {name}")),
-                Span::raw(format!("{:>FILES$}", files_column(node))),
-                Span::raw(format!("{:>HISTORY$} ", history_column(node))),
+                Span::raw(format!("{:>FILES$}", screen.files_label(row.node))),
+                Span::raw(format!("{:>HISTORY$} ", screen.kept_label(row.node))),
             ]);
             if index == selected {
                 line.style(highlight(true))
-            } else if node.totals.followed == 0 {
+            } else if mark == Mark::Out {
                 line.style(Style::new().dim())
             } else {
                 line
@@ -105,8 +100,8 @@ pub fn draw_manager(frame: &mut Frame, screen: &Screen, deleting: Option<(usize,
         frame.render_widget(Paragraph::new(lines), area);
     }
 
-    if let Some((index, button)) = screen.warning() {
-        draw_warning(frame, screen.tree().node(index), button);
+    if let Some((words, (_, button))) = screen.warning_words().zip(screen.warning()) {
+        draw_warning(frame, &words, button);
     }
     if let Some((done, total)) = deleting {
         let progress = Line::raw(text::progress(done, total)).centered();
@@ -114,17 +109,9 @@ pub fn draw_manager(frame: &mut Frame, screen: &Screen, deleting: Option<(usize,
     }
 }
 
-/// Draws over `frame` the window that warns before what the history keeps of `node` is deleted,
-/// with its two buttons, `selected` one of them.
-fn draw_warning(frame: &mut Frame, node: &Node, selected: Button) {
-    let totals = node.totals;
-    let warning = text::forget_question(
-        &node.path,
-        totals.kept,
-        totals.bytes,
-        totals.dialogs,
-        totals.followed > 0,
-    );
+/// Draws over `frame` the window of `warning`, shown before something is deleted, with its two
+/// buttons, `selected` one of them.
+fn draw_warning(frame: &mut Frame, warning: &str, selected: Button) {
     // The frame and a cell inside it on each side.
     let room = usize::from(WINDOW_WIDTH.min(frame.area().width).saturating_sub(4));
     let mut lines: Vec<Line> = Vec::new();
@@ -181,20 +168,17 @@ fn draw_window(frame: &mut Frame, title: &str, keys: &str, lines: Vec<Line>) {
 
 /// Returns the column of the name of `node`, the node of `row`, `width` cells wide: moved to
 /// the right under its directory, with a triangle for a directory and a box that tells whether
-/// gloss follows it: `[x]` all of it, `[~]` a part, `[ ]` nothing.
-fn name_column(node: &Node, row: &Row, width: usize) -> String {
+/// gloss follows it, as `mark` says: `[x]` all of it, `[~]` a part, `[ ]` nothing.
+fn name_column(node: &Node, mark: Mark, row: &Row, width: usize) -> String {
     let fold = match (node.is_dir, node.open) {
         (false, _) => ' ',
         (true, true) => '▾',
         (true, false) => '▸',
     };
-    let totals = node.totals;
-    let mark = if totals.followed == 0 {
-        ' '
-    } else if totals.followed == totals.files {
-        'x'
-    } else {
-        '~'
+    let mark = match mark {
+        Mark::Out => ' ',
+        Mark::Part => '~',
+        Mark::Followed => 'x',
     };
     let start = format!("{}{fold} [{mark}] ", "  ".repeat(row.depth));
     let end = if node.is_dir { "/" } else { "" };
@@ -205,30 +189,4 @@ fn name_column(node: &Node, row: &Row, width: usize) -> String {
 
     let rest = width.saturating_sub(cells(&name));
     format!("{name}{}", " ".repeat(rest))
-}
-
-/// Returns how many files the directory `node` has, and how many of them gloss follows when it
-/// is a part; nothing for a file.
-fn files_column(node: &Node) -> String {
-    let totals = node.totals;
-    if !node.is_dir {
-        String::new()
-    } else if totals.followed == 0 || totals.followed == totals.files {
-        text::grouped(totals.files)
-    } else {
-        format!(
-            "{} of {}",
-            text::grouped(totals.followed),
-            text::grouped(totals.files)
-        )
-    }
-}
-
-/// Returns how much the history keeps of `node`; nothing when it keeps nothing.
-fn history_column(node: &Node) -> String {
-    if node.totals.kept == 0 {
-        String::new()
-    } else {
-        text::bytes(node.totals.bytes)
-    }
 }

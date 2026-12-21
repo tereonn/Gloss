@@ -4,13 +4,15 @@ use crate::deps::Deps;
 use crate::deps::programs::Programs;
 use crate::deps::stdio::Stdio;
 use crate::dialog::{self, DialogError};
+use crate::gui::{self, GuiError};
 use crate::init::{self, InitError, Missing};
 use crate::parser::Command;
 use crate::release::{ReleaseError, Version};
 use crate::remove::{self, RemoveError};
 use crate::text::to_agent::{self, AgentCommand};
 use crate::tour::{self, TourError};
-use crate::{hook, manager, review, text, update};
+use crate::update::{self, UpdateError, Updated, Window};
+use crate::{hook, manager, review, text};
 
 /// Calls the handler of `command` with the implementations of `deps`, prints its result and
 /// returns the exit code.
@@ -69,6 +71,18 @@ fn run(command: Command, deps: &Deps) -> Result<Option<String>, String> {
             .map_err(|error| text::review_failed(&error))?;
             return Ok(None);
         }
+        Command::Gui { folder } => {
+            gui::run(
+                &deps.fs,
+                &deps.clock,
+                &deps.terminal,
+                &deps.programs,
+                &deps.stdio,
+                folder.as_deref(),
+            )
+            .map_err(|error| gui_refusal(&error))?;
+            return Ok(None);
+        }
         Command::Manager => {
             let deleted = manager::run(&deps.fs, &deps.terminal, &deps.storage, &deps.scope)
                 .map_err(|error| text::manager_failed(&error))?;
@@ -80,7 +94,7 @@ fn run(command: Command, deps: &Deps) -> Result<Option<String>, String> {
         Command::Update => {
             let updated = update::run(&deps.fs, &deps.programs, &deps.stdio)
                 .map_err(|error| update_refusal(&error))?;
-            text::updated(Version::current(), updated)
+            update_summary(updated)?
         }
         Command::Remove { yes, forced } => {
             let removed = remove::run(&deps.fs, &deps.terminal, &deps.storage, yes, forced)
@@ -183,14 +197,63 @@ fn init_refusal(error: &InitError) -> String {
     }
 }
 
+/// Returns the message for the person of what update did, `updated`.
+///
+/// # Errors
+///
+/// Returns the message of why the window is not updated, when gloss is.
+fn update_summary(updated: Option<Updated>) -> Result<String, String> {
+    let from = Version::current();
+    let Some(Updated { version, window }) = updated else {
+        return Ok(text::updated(from, None, false));
+    };
+
+    match window {
+        Window::Absent => Ok(text::updated(from, Some(version), false)),
+        Window::Updated => Ok(text::updated(from, Some(version), true)),
+        Window::DoesNotStart(path, error) => Err(text::update_window_does_not_start(
+            version,
+            &path,
+            &error,
+            gui::lacked_webkit(&error),
+        )),
+        Window::Failed(path, error) => Err(text::update_window_failed(version, &path, &error)),
+    }
+}
+
 /// Returns the message for the person of why update left gloss as it was.
-fn update_refusal(error: &ReleaseError) -> String {
+fn update_refusal(error: &UpdateError) -> String {
     match error {
-        ReleaseError::NoBuilds => text::update_no_builds(),
-        ReleaseError::NotBuilt(version) => text::update_not_built(*version),
-        ReleaseError::Damaged => text::update_damaged(),
-        ReleaseError::DoesNotStart(error) => text::update_does_not_start(error),
-        ReleaseError::Io(error) => text::update_failed(error),
+        UpdateError::Replace(program, error) => text::update_in_use(program, error),
+        UpdateError::Release(ReleaseError::NoBuilds) => text::update_no_builds(),
+        UpdateError::Release(ReleaseError::NotBuilt(version)) => text::update_not_built(*version),
+        UpdateError::Release(ReleaseError::Damaged) => text::update_damaged(),
+        // Only gloss itself makes update fail so.
+        UpdateError::Release(ReleaseError::DoesNotStart(_, error)) => {
+            text::update_does_not_start(error)
+        }
+        UpdateError::Release(ReleaseError::Io(error)) => text::update_failed(error),
+    }
+}
+
+/// Returns the message for the person of why gui opened no window.
+fn gui_refusal(error: &GuiError) -> String {
+    match error {
+        GuiError::NoTerminal(version) => text::gui_no_terminal(*version),
+        GuiError::Declined => text::gui_declined(),
+        GuiError::Broken(window, error) => {
+            text::gui_broken(window, error, gui::lacked_webkit(error))
+        }
+        GuiError::NoWebKit => text::gui_no_webkit(),
+        GuiError::CannotOpen(error) => text::gui_cannot_open(error),
+        GuiError::Replace(window, error) => text::gui_in_use(window, error),
+        GuiError::Release(ReleaseError::NoBuilds) => text::gui_no_builds(),
+        GuiError::Release(ReleaseError::NotBuilt(version)) => text::gui_not_built(*version),
+        GuiError::Release(ReleaseError::Damaged) => text::gui_damaged(),
+        GuiError::Release(ReleaseError::DoesNotStart(_, error)) => {
+            text::gui_does_not_start(error, gui::lacked_webkit(error))
+        }
+        GuiError::Release(ReleaseError::Io(error)) => text::gui_failed(error),
     }
 }
 

@@ -118,6 +118,21 @@ impl Iterations {
         self.range_start = self.selected().map(|iteration| iteration.id);
     }
 
+    /// Selects the range from where the selection started to the iteration `to`; returns whether
+    /// other iterations are selected now. An iteration that is not listed changes nothing.
+    pub fn stretch(&mut self, to: IterationId) -> bool {
+        let Some(row) = self.row(to) else {
+            return false;
+        };
+        let span = self.span();
+        if !self.ranging() {
+            self.start_range();
+        }
+        self.selected = Some(row);
+
+        self.span() != span
+    }
+
     /// Drops the selection of a range: the selected iteration stays selected alone. Returns
     /// whether other iterations were selected with it.
     pub fn drop_range(&mut self) -> bool {

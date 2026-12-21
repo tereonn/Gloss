@@ -1,0 +1,31 @@
+[package]
+name = "gloss-gui"
+version.workspace = true
+edition = "2024"
+description = "Code review for AI coding agents, in a window"
+license = "MIT"
+
+[features]
+# What the tests drive the window with; the program itself has nothing of it.
+stand = [
+    "dep:block2",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "dep:objc2-web-kit",
+]
+
+[dependencies]
+gloss = { path = "../gloss" }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tauri = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-web-kit = { version = "0.3", optional = true }
+
+[build-dependencies]
+tauri-build = "2"

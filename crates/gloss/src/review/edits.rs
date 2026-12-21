@@ -7,13 +7,25 @@
 
 use super::list;
 use crate::deps::storage::{
-    About, AgentEdit, ChangedFile, Dialog, DialogId, DiffOf, EditedFile, Message, Span, StateId,
+    About, AgentEdit, ChangedFile, Dialog, DialogId, DiffOf, EditId, EditedFile, Message, Span,
+    StateId,
 };
 use crate::path::RelPath;
+
+/// Is which row of the edits of a dialog it is, whatever rows are above it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum EditKey {
+    /// Is the origin.
+    Origin,
+    /// Is a file of an edit; `None` for an edit that changed no file.
+    Edit(EditId, Option<RelPath>),
+}
 
 /// Is a row of the edits of a dialog: the origin, or one file of an edit of the agent for it,
 /// or an edit that changed no file.
 pub struct EditRow<'a> {
+    /// Is which row it is.
+    pub key: EditKey,
     /// Is the edit; `None` for the origin.
     pub edit: Option<&'a AgentEdit>,
     /// Is the iterations the file is changed in: of the dialog's diff for the origin, of the
@@ -42,7 +54,7 @@ pub struct Edits {
     /// Is that file as that diff changed it, once the files of the diff are known.
     origin: Option<ChangedFile>,
     /// Is the selected row.
-    row: usize,
+    selected: EditKey,
 }
 
 impl Edits {
@@ -54,7 +66,7 @@ impl Edits {
             span: dialog.data.span(),
             path: dialog.data.target.file.clone(),
             origin: None,
-            row: 0,
+            selected: EditKey::Origin,
         }
     }
 
@@ -78,42 +90,66 @@ impl Edits {
         self.span
     }
 
-    /// Returns the index of the selected row.
-    pub fn row(&self) -> usize {
-        self.row
+    /// Returns the index of the selected row among those of the edits of `dialog`; 0, that of
+    /// the origin, when it is gone.
+    pub fn row(&self, dialog: &Dialog) -> usize {
+        self.rows(dialog)
+            .iter()
+            .position(|row| row.key == self.selected)
+            .unwrap_or(0)
     }
 
     /// Returns whether the origin is selected.
     pub fn on_origin(&self) -> bool {
-        self.row == 0
+        self.selected == EditKey::Origin
     }
 
     /// Selects the next row of the edits of `dialog` when `down`, the previous one otherwise;
     /// returns whether the selection moved.
     pub fn step(&mut self, dialog: &Dialog, down: bool) -> bool {
-        let moved = list::stepped(self.row, 1, self.rows(dialog).len(), down);
-        let changed = moved != self.row;
-        self.row = moved;
+        let rows = self.rows(dialog);
+        let Some(row) = rows.get(list::stepped(self.row(dialog), 1, rows.len(), down)) else {
+            return false;
+        };
+        let key = row.key.clone();
 
-        changed
+        self.select(dialog, &key)
+    }
+
+    /// Selects `row` of the edits of `dialog`; returns whether the selection moved: it does not
+    /// when there is no such row any more.
+    pub fn select(&mut self, dialog: &Dialog, row: &EditKey) -> bool {
+        if self.selected == *row || self.rows(dialog).iter().all(|other| other.key != *row) {
+            return false;
+        }
+        self.selected = row.clone();
+
+        true
+    }
+
+    /// Selects the origin when the selected row of the edits of `dialog` is gone; returns
+    /// whether it was.
+    pub fn keep(&mut self, dialog: &Dialog) -> bool {
+        if self.rows(dialog).iter().any(|row| row.key == self.selected) {
+            return false;
+        }
+        self.selected = EditKey::Origin;
+
+        true
     }
 
     /// Returns the selected row of the edits of `dialog`.
     pub fn selected<'a>(&'a self, dialog: &'a Dialog) -> Option<EditRow<'a>> {
-        self.rows(dialog).into_iter().nth(self.row)
+        self.rows(dialog).into_iter().nth(self.row(dialog))
     }
 
     /// Returns the rows of the edits of `dialog`, the dialog these edits are of.
     pub fn rows<'a>(&'a self, dialog: &'a Dialog) -> Vec<EditRow<'a>> {
-        let mut edits: Vec<(&AgentEdit, Option<&Message>)> = dialog
-            .messages
-            .iter()
-            .filter_map(|message| Some((message.edit.as_ref()?, Some(message))))
-            .chain(dialog.unanswered.iter().map(|edit| (edit, None)))
-            .collect();
+        let mut edits: Vec<_> = dialog.edits().collect();
         edits.sort_by_key(|(edit, _)| edit.id);
 
         let origin = EditRow {
+            key: EditKey::Origin,
             edit: None,
             span: dialog.data.span(),
             file: self.origin.as_ref(),
@@ -137,6 +173,7 @@ impl Edits {
                 edit.files.iter().map(Some).collect()
             };
             files.into_iter().map(move |edited| EditRow {
+                key: EditKey::Edit(edit.id, edited.map(|edited| edited.file.path.clone())),
                 edit: Some(edit),
                 span: Span::one(edit.iteration),
                 file: edited.map(|edited| &edited.file),

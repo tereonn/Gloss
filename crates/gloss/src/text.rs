@@ -6,13 +6,17 @@
 
 pub mod to_agent;
 
+use std::ffi::OsStr;
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::agent::{Agent, Registration};
 use crate::path::RelPath;
-use crate::release::{REPOSITORY, Version};
+use crate::release::{Program, REPOSITORY, Version};
+
+/// Is how to install WebKitGTK, which the window needs on Linux, where most people have it.
+const INSTALL_WEBKIT: &str = "on Ubuntu and Debian, sudo apt install libwebkit2gtk-4.1-0";
 
 /// Returns the question that asks the person to pick one of `agents` by its number.
 pub fn agent_question(agents: &[Agent]) -> String {
@@ -302,6 +306,38 @@ pub fn iteration_left_open(error: &io::Error) -> String {
     format!("The iteration the agent left open could not be closed: {error}")
 }
 
+/// Returns the notice that the dialog the reviewer wrote to was deleted in another window.
+pub fn dialog_gone() -> String {
+    "The dialog was deleted in another window. Copy your text if you need it.".to_owned()
+}
+
+/// Returns the notice that the history of the file the reviewer started a dialog on was deleted
+/// in another window.
+pub fn file_forgotten() -> String {
+    "The history of the file was deleted in another window. Copy your text if you need it."
+        .to_owned()
+}
+
+/// Returns the notice that the message the reviewer was changing is not the same any more.
+pub fn message_changed() -> String {
+    "The message was changed or deleted in another window. Copy your text if you need it."
+        .to_owned()
+}
+
+/// Returns the notice that the session the reviewer switched to was deleted in another window.
+pub fn session_gone() -> String {
+    "The session was deleted in another window.".to_owned()
+}
+
+/// Returns the notice that another window made the session `name` the active one; `None` is that
+/// of the whole history.
+pub fn session_switched(name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("Another window switched to the session \"{name}\"."),
+        None => "Another window switched to all history.".to_owned(),
+    }
+}
+
 /// Returns that the agent speaks version `theirs` of the protocol and gloss `ours`.
 pub fn other_protocol(theirs: &str, ours: u64) -> String {
     format!("it speaks version {theirs} of the protocol, gloss speaks {ours}")
@@ -418,18 +454,55 @@ pub fn remove_failed(error: &io::Error) -> String {
     format!("gloss remove: {error}")
 }
 
-/// Returns the note that update found the release `version` and fetches it.
-pub fn update_started(version: Version) -> String {
-    format!("Downloading gloss {version}...\n")
+/// Returns the note that `program` of release `version` is being fetched.
+pub fn downloading(program: Program, version: Version) -> String {
+    format!("Downloading {program} {version}...\n")
 }
 
 /// Returns what update did to the gloss of version `from`: `to` is the version in its place now,
-/// `None` when there is no later one.
-pub fn updated(from: Version, to: Option<Version>) -> String {
+/// `None` when there is no later one; the window is of that version too when `window`.
+pub fn updated(from: Version, to: Option<Version>, window: bool) -> String {
     match to {
+        Some(to) if window => format!("gloss and gloss-gui are updated from {from} to {to}."),
         Some(to) => format!("gloss is updated from {from} to {to}."),
         None => format!("gloss {from} is the latest version."),
     }
+}
+
+/// Returns the refusal of update to replace the file `program`, which failed with `error`.
+pub fn update_in_use(program: &Path, error: &io::Error) -> String {
+    format!(
+        "gloss update: cannot replace {}: {error}; close every gloss window and review, then try \
+         again; nothing was changed",
+        program.display()
+    )
+}
+
+/// Returns that gloss is updated to `version`, but the new window failed to start with `error`,
+/// for the lack of WebKitGTK when `webkit`, and the old one stays at `window`.
+pub fn update_window_does_not_start(
+    version: Version,
+    window: &Path,
+    error: &io::Error,
+    webkit: bool,
+) -> String {
+    format!(
+        "gloss update: gloss is updated to {version}, but the new gloss-gui does not start on \
+         this system, so the old one stays at {}:\n  {error}{}\n  delete it, or fix that and run \
+         gloss gui to download gloss-gui {version}",
+        window.display(),
+        gui_needs(webkit)
+    )
+}
+
+/// Returns that gloss is updated to `version`, but the file `window` of the window failed to be
+/// replaced with `error`.
+pub fn update_window_failed(version: Version, window: &Path, error: &io::Error) -> String {
+    format!(
+        "gloss update: gloss is updated to {version}, but gloss-gui is not: cannot replace {}: \
+         {error}\n  close every gloss window, then run gloss gui to download it",
+        window.display()
+    )
 }
 
 /// Returns the refusal of update on a system releases have no build for.
@@ -464,15 +537,167 @@ pub fn update_failed(error: &io::Error) -> String {
     format!("gloss update: {error}")
 }
 
+/// Returns the question whether to download the window of `version`: none is `installed`, or the
+/// one next to gloss is of another version.
+pub fn gui_question(installed: bool, version: Version) -> String {
+    if installed {
+        format!(
+            "gloss-gui next to gloss is not {version}, the version of gloss; they must be the \
+             same.\nDownload gloss-gui {version} from GitHub in its place? [y/N] "
+        )
+    } else {
+        format!(
+            "gloss-gui, the window of gloss, is not installed.\nDownload gloss-gui {version} from \
+             GitHub and put it next to gloss? [y/N] "
+        )
+    }
+}
+
+/// Returns that the window is put at `window`.
+pub fn gui_installed(window: &Path) -> String {
+    format!("Installed {}", window.display())
+}
+
+/// Returns the refusal of gui when the person did not agree to download the window.
+pub fn gui_declined() -> String {
+    "gloss gui: cancelled, nothing was downloaded".to_owned()
+}
+
+/// Returns the refusal of gui when there is no terminal to ask whether to download the window of
+/// `version`.
+pub fn gui_no_terminal(version: Version) -> String {
+    format!(
+        "gloss gui: no terminal to ask in whether to download gloss-gui {version}; run gloss gui \
+         in a terminal"
+    )
+}
+
+/// Returns the refusal of gui when the installed window at `window` fails to start with `error`,
+/// for the lack of WebKitGTK when `webkit`.
+pub fn gui_broken(window: &Path, error: &io::Error, webkit: bool) -> String {
+    format!(
+        "gloss gui: {} does not start; delete it, and gloss gui will download it again\n  \
+         {error}{}",
+        window.display(),
+        gui_needs(webkit)
+    )
+}
+
+/// Returns the refusal of gui on Linux without WebKitGTK.
+pub fn gui_no_webkit() -> String {
+    format!(
+        "gloss gui: gloss-gui needs WebKitGTK 4.1, which is not installed: {INSTALL_WEBKIT}; on \
+         Fedora, sudo dnf install webkit2gtk4.1"
+    )
+}
+
+/// Returns the refusal of gui to replace the file `window`, which failed with `error`.
+pub fn gui_in_use(window: &Path, error: &io::Error) -> String {
+    format!(
+        "gloss gui: cannot replace {}: {error}; close every gloss window, then try again",
+        window.display()
+    )
+}
+
+/// Returns the refusal of gui on a system releases have no build for.
+pub fn gui_no_builds() -> String {
+    format!(
+        "gloss gui: there are no ready builds of gloss-gui for this system; build it from the \
+         sources of {REPOSITORY}"
+    )
+}
+
+/// Returns the refusal of gui while the release `version` has no window for this system.
+pub fn gui_not_built(version: Version) -> String {
+    format!(
+        "gloss gui: the releases have no gloss-gui {version} for this system yet; try again \
+         later, or build it from the sources of {REPOSITORY}"
+    )
+}
+
+/// Returns the refusal of gui to use an archive with another SHA-256 than published.
+pub fn gui_damaged() -> String {
+    "gloss gui: the download is damaged: its SHA-256 does not match; nothing was installed"
+        .to_owned()
+}
+
+/// Returns the refusal of gui to use a downloaded window that fails to start with `error`, for
+/// the lack of WebKitGTK when `webkit`.
+pub fn gui_does_not_start(error: &io::Error, webkit: bool) -> String {
+    format!(
+        "gloss gui: the downloaded gloss-gui does not start on this system; nothing was \
+         installed\n  {error}{}",
+        gui_needs(webkit)
+    )
+}
+
+/// Returns the failure of gui with `error`.
+pub fn gui_failed(error: &io::Error) -> String {
+    format!("gloss gui: {error}")
+}
+
+/// Returns the refusal of gui when the window cannot open here: `error` has the words of
+/// `gloss-gui --check`, [`no_display`] or [`no_webview`].
+pub fn gui_cannot_open(error: &io::Error) -> String {
+    format!("gloss gui: {error}")
+}
+
+/// Returns why the window cannot open on Linux without a display.
+pub fn no_display() -> &'static str {
+    "there is no display to open the window on: neither DISPLAY nor WAYLAND_DISPLAY is set"
+}
+
+/// Returns why the window cannot open on Windows without WebView2.
+pub fn no_webview() -> &'static str {
+    "the window needs Microsoft Edge WebView2, which is not installed; get it from \
+     https://developer.microsoft.com/microsoft-edge/webview2/"
+}
+
+/// Returns the line of the log of the window before the window of `version` is started at
+/// `now_ns` in the directory `dir`, over `folder` when one was given.
+pub fn gui_log_header(
+    now_ns: i128,
+    version: Version,
+    dir: &Path,
+    folder: Option<&OsStr>,
+) -> String {
+    let mut header = format!(
+        "--- {} gloss-gui {version} in {}",
+        minute(now_ns).unwrap_or_default(),
+        dir.display()
+    );
+    if let Some(folder) = folder {
+        // Writing to a `String` cannot fail.
+        let _ = write!(header, " {}", folder.display());
+    }
+
+    header
+}
+
+/// Returns a line on WebKitGTK when the window failed to start for its lack, `webkit`; nothing
+/// for another cause, where the advice would mislead.
+pub fn gui_needs(webkit: bool) -> String {
+    if webkit {
+        format!("\n  gloss-gui needs WebKitGTK 4.1: {INSTALL_WEBKIT}")
+    } else {
+        String::new()
+    }
+}
+
 /// Returns the name of a session created at `now_ns` that the reviewer did not name: the date
 /// and the time there in the time zone of the system.
 pub fn session_name(now_ns: i128) -> String {
-    jiff::Timestamp::from_nanosecond(now_ns).map_or_else(
-        |_| "session".to_owned(),
-        |time| {
-            time.to_zoned_datetime(jiff::tz::TimeZone::system())
-                .strftime("%Y-%m-%d %H:%M")
-                .to_string()
-        },
+    minute(now_ns).unwrap_or_else(|| "session".to_owned())
+}
+
+/// Returns the date and the time of `now_ns` to the minute in the time zone of the system;
+/// `None` when it is out of the range of dates.
+fn minute(now_ns: i128) -> Option<String> {
+    let time = jiff::Timestamp::from_nanosecond(now_ns).ok()?;
+
+    Some(
+        time.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string(),
     )
 }

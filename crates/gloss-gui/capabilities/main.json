@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "What the page may ask of the window it is in",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
+}
