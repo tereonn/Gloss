@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The source of icon.png and icon.ico: a line of code with the mark of a dialog in the margin
+       and a note on it. The colours are those of the dark theme of the window. -->
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c3140"/>
+      <stop offset="1" stop-color="#16181d"/>
+    </linearGradient>
+    <linearGradient id="bubble" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#93b8ff"/>
+      <stop offset="1" stop-color="#5c8cf0"/>
+    </linearGradient>
+  </defs>
+  <!-- the tile, on the grid of macOS icons -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#back)"/>
+  <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#ffffff" stroke-opacity=".1" stroke-width="2"/>
+
+  <!-- lines of code -->
+  <rect x="270" y="430" width="250" height="72" rx="36" fill="#444b59"/>
+  <rect x="270" y="710" width="330" height="72" rx="36" fill="#444b59"/>
+
+  <!-- the line a dialog is on: lit, with the mark in the margin -->
+  <rect x="190" y="552" width="44" height="96" rx="22" fill="#e3b565"/>
+  <rect x="270" y="564" width="420" height="72" rx="36" fill="#e6e9ef"/>
+
+  <!-- the gloss: a note on the line -->
+  <path d="M600 200 h170 a84 84 0 0 1 84 84 v116 a84 84 0 0 1 -84 84 h-100 l-92 82 v-82 h0 a84 84 0 0 1 -62 -81 v-119 a84 84 0 0 1 84 -84 z" fill="url(#bubble)"/>
+  <rect x="604" y="290" width="170" height="44" rx="22" fill="#0b1220" fill-opacity=".5"/>
+  <rect x="604" y="366" width="110" height="44" rx="22" fill="#0b1220" fill-opacity=".5"/>
+</svg>
