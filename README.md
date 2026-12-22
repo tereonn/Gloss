@@ -1,6 +1,6 @@
 # gloss
 
-Code review for AI coding agents, in the terminal.
+Code review for AI coding agents, in the terminal or in a window.
 
 An agent makes dozens of edits in a session. gloss records its work turn by
 turn, lets you comment on any line, and gets the agent to answer next to that
@@ -8,6 +8,8 @@ line — with words or with the edit that fixes it. Comments live outside the
 source, so the code stays clean.
 
 ![Reviewing an iteration: its diff, the dialogs on it](assets/review.png)
+
+![The same in the window](assets/review-window.png)
 
 Works with [Claude Code](https://claude.com/claude-code) and
 [Codex](https://github.com/openai/codex).
@@ -25,7 +27,11 @@ Works with [Claude Code](https://claude.com/claude-code) and
 
 ![A dialog: the reviewer asks, the agent answers on the line](assets/dialog.png)
 
+![The dialog in the window](assets/dialog-window.png)
+
 ![A tour: a route through the calls, the note above the stop](assets/tour.png)
+
+![The tour in the window](assets/tour-window.png)
 
 ## Install
 
@@ -102,6 +108,12 @@ then `cargo build --release --locked -p gloss-gui`, and put
 
    ```bash
    gloss
+   ```
+
+   or, in a window (see [The window](#the-window)):
+
+   ```bash
+   gloss gui
    ```
 
 To disconnect gloss and delete its history, run `gloss remove` in the
