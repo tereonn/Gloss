@@ -7,4 +7,4 @@ default-members = ["crates/gloss"]
 
 # One number for both programs: `gloss gui` runs only the window of its own version.
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"

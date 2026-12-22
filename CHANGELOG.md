@@ -3,6 +3,12 @@
 <!-- The section of a version is the text of its GitHub release: the heading is the version
 alone, and a paragraph or a list item takes one line, since GitHub breaks lines there. -->
 
+## 0.5.1
+
+### Fixed
+
+- The window has an icon of its own in the Dock, the taskbar and its title, instead of a square of one colour.
+
 ## 0.5.0
 
 The history of 0.4 is read as it is: there is nothing to do before you update from it.

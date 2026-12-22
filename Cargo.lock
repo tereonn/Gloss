@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "gloss"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "clap",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "gloss-gui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "block2",
  "gloss",
